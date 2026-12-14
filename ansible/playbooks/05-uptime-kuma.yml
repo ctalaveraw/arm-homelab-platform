@@ -7,6 +7,9 @@
   become: true
 
   tasks:
+    - name: Prepare LAN bind readiness check
+      ansible.builtin.import_tasks: ../tasks/install-bind-check.yml
+
     - name: Ensure persistent services namespace exists
       ansible.builtin.file:
         path: /srv/storage/state/services

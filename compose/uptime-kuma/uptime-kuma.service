@@ -20,11 +20,12 @@ WorkingDirectory=/srv/platform/compose/uptime-kuma
 
 # Reject unexpected filesystems or Compose bind destinations.
 ExecStartPre=/usr/local/sbin/uptime-kuma-check-storage
+ExecStartPre=/usr/bin/python3 -I /usr/local/sbin/platform-wait-for-bind server .env
 
 ExecStart=/usr/bin/docker-compose --env-file /srv/platform/compose/uptime-kuma/.env -f /srv/platform/compose/uptime-kuma/compose.yml up -d
 ExecStop=/usr/bin/docker-compose --env-file /srv/platform/compose/uptime-kuma/.env -f /srv/platform/compose/uptime-kuma/compose.yml down
 
-TimeoutStartSec=300
+TimeoutStartSec=510
 TimeoutStopSec=90
 
 [Install]

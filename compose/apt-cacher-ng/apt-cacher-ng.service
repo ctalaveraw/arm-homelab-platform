@@ -14,11 +14,12 @@ RemainAfterExit=yes
 WorkingDirectory=/srv/platform/compose/apt-cacher-ng
 
 ExecStartPre=/usr/local/sbin/apt-cacher-ng-check-storage
+ExecStartPre=/usr/bin/python3 -I /usr/local/sbin/platform-wait-for-bind server .env
 
 ExecStart=/usr/bin/docker-compose --env-file /srv/platform/compose/apt-cacher-ng/.env -f /srv/platform/compose/apt-cacher-ng/compose.yml up -d
 ExecStop=/usr/bin/docker-compose --env-file /srv/platform/compose/apt-cacher-ng/.env -f /srv/platform/compose/apt-cacher-ng/compose.yml down
 
-TimeoutStartSec=300
+TimeoutStartSec=510
 TimeoutStopSec=90
 
 [Install]
