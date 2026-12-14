@@ -7,6 +7,23 @@
   become: true
 
   tasks:
+    - name: Check for local private HTTPS settings
+      ansible.builtin.stat:
+        path: /srv/platform/compose/caddy/.env
+        get_checksum: false
+      register: private_https_env
+
+    - name: Require explicit private HTTPS configuration before enablement
+      ansible.builtin.assert:
+        that:
+          - private_https_env.stat.isreg | default(false)
+        fail_msg: >-
+          Optional private HTTPS needs compose/caddy/.env.
+          Skip 11-caddy.yml for HTTP-only Forgejo or public Zulip.
+
+    - name: Prepare LAN bind readiness check
+      ansible.builtin.import_tasks: ../tasks/install-bind-check.yml
+
     - name: Prepare persistent certificate storage
       ansible.builtin.file:
         path: "/srv/storage/state/services/caddy/{{ item }}"
