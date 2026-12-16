@@ -138,3 +138,72 @@ guards. Run the affected 07-prometheus.yml or 08-grafana.yml play in a
 maintenance window to enforce 0644 on its declared public files. Grafana
 also requires 0755 on its declared dashboard and provisioning directories.
 These plays can restart services. Never recursively relax checkout permissions.
+
+## Management network policy
+
+Use `12-controller-boot.yml` only on the local R5C. Both policies default to
+preserve. They are independent of the application plays. The play imports
+the standard storage preflight and requires a working management link for
+installation. It does not restart networking, apply Netplan or start ingress.
+
+The observed Armbian override cleared Netplan's wait commands and used
+`--any --timeout=20`. The wired link gained carrier early but DHCP completed
+around 138 seconds into boot. The platform drop-in sorts after both files
+and waits for routable IPv4 on one selected interface for up to 180 seconds
+by default. An outage can therefore delay other network-online consumers.
+A failed wait can still release the target. Retain all application guards.
+Investigate slow DHCP separately. The wait does not promise DNS, a particular
+address or a working upstream.
+
+### Install and verify
+
+From /srv/platform verify the management interface with networkctl and
+the default route. Keep console access available for the reboot test.
+Check systemctl cat for competing overrides. Supply the real link name
+in place of the example. Accepted timeouts are 1 through 300 seconds.
+
+```bash
+AP=.ci-venv/bin/ansible-playbook
+P=ansible/playbooks/12-controller-boot.yml
+I=ansible/inventories/local.ini
+"$AP" -i "$I" --limit r5c -K "$P" -e management_wait=install \
+  -e management_interface=eth0 -e management_timeout=180
+
+systemctl show systemd-networkd-wait-online.service --no-pager \
+  -p ExecStart -p DropInPaths -p NeedDaemonReload
+```
+
+Require the selected interface, routable IPv4 and requested timeout as the
+only effective command. Stop before reboot if a later override wins. Repeat
+the play and expect zero changes. A daemon reload leaves earlier failed
+results visible. After a planned boot check the current boot journal for
+the lease, wait result and service starts. Confirm the LAN applications,
+Pi scrapes and both public organization logins before accepting the change.
+
+### Optional private HTTPS
+
+For a LAN-only Forgejo installation with an existing failed or inactive
+management unit and no private .env, explicitly retire its boot enablement.
+Inspect dependencies and verify direct HTTP and SSH access first.
+
+```bash
+"$AP" -i "$I" --limit r5c -K "$P" -e private_https_boot=disable
+systemctl is-enabled caddy.service caddy-public.service
+```
+
+Expect disabled and enabled respectively on a controller already serving
+public chat. The play leaves the current runtime and certificate state
+alone. It refuses active or configured private ingress. Running 11-caddy.yml
+with valid settings later can re-enable private HTTPS.
+
+### Rollback
+
+```bash
+"$AP" -i "$I" --limit r5c -K "$P" -e management_wait=remove
+systemctl cat systemd-networkd-wait-online.service --no-pager
+```
+
+This removes only the marked platform file. Confirm the original effective
+wait policy. To restore previous private enablement separately, first restore
+valid private settings and review 11-caddy.yml before running it. Enabling
+an unconfigured unit will bring back the previous boot failure.
