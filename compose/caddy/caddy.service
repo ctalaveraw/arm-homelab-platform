@@ -11,10 +11,11 @@ Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/srv/platform/compose/caddy
 ExecStartPre=/usr/local/sbin/caddy-check-storage
+ExecStartPre=/usr/bin/python3 -I /usr/local/sbin/platform-wait-for-bind server .env
 ExecStartPre=/usr/bin/docker-compose --env-file /srv/platform/compose/caddy/.env -f /srv/platform/compose/caddy/compose.yml run --rm --no-deps server caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 ExecStart=/usr/bin/docker-compose --env-file /srv/platform/compose/caddy/.env -f /srv/platform/compose/caddy/compose.yml up -d
 ExecStop=/usr/bin/docker-compose --env-file /srv/platform/compose/caddy/.env -f /srv/platform/compose/caddy/compose.yml down
-TimeoutStartSec=300
+TimeoutStartSec=510
 TimeoutStopSec=90
 
 [Install]

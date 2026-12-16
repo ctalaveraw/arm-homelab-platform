@@ -1,0 +1,8 @@
+---
+- name: Install controller IPv4 bind readiness check
+  ansible.builtin.copy:
+    src: "{{ playbook_dir | dirname }}/files/wait_for_bind.py"
+    dest: /usr/local/sbin/platform-wait-for-bind
+    owner: root
+    group: root
+    mode: '0644'

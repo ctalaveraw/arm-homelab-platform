@@ -12,10 +12,11 @@ WorkingDirectory=/srv/platform/compose/observability
 Environment=STATE_SERVICES_ROOT=/srv/storage/state/services
 
 ExecStartPre=/usr/local/sbin/grafana-check-storage
+ExecStartPre=/usr/bin/python3 -I /usr/local/sbin/platform-wait-for-bind grafana /dev/null
 ExecStart=/usr/bin/docker-compose --env-file /dev/null -f /srv/platform/compose/observability/compose.yml up -d grafana
 ExecStop=/usr/bin/docker-compose --env-file /dev/null -f /srv/platform/compose/observability/compose.yml stop grafana
 
-TimeoutStartSec=300
+TimeoutStartSec=510
 TimeoutStopSec=90
 
 [Install]

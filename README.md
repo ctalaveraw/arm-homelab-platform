@@ -39,6 +39,8 @@ The old Gitea services are stopped and disabled. Their state, images, manifests 
 
 ## Configuration and lifecycle
 
+See [controller boot and diagnostics](docs/runbooks/controller-boot.md) for late DHCP, optional ingress, and playbook evidence.
+
 Run playbooks from the controller checkout at `/srv/platform`. Use the service's `.env.example` to prepare its local `.env`; retain existing credentials when updating an installation. Local secrets, runner registration and private keys stay outside Git.
 
 The Forgejo example matches the current LAN URL and port. Bind addresses must be supplied explicitly. A new parallel migration must override HTTP to `3002` before starting beside Gitea, as described in the migration runbook.

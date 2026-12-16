@@ -162,7 +162,7 @@ if (
     or str(ports[0].get("published")) != "3300"
     or ports[0].get("target") != 3000
 ):
-    fail("Grafana must publish only localhost port 3300")
+    fail("Grafana must publish only 10.0.0.50:3300 to container port 3000")
 
 env = service.get("environment", {})
 if (

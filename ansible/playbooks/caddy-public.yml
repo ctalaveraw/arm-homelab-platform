@@ -80,6 +80,14 @@
         group: root
         mode: '0755'
 
+    - name: Install public tunnel startup checks
+      ansible.builtin.copy:
+        src: "{{ playbook_dir | dirname | dirname }}/compose/caddy-public/tunnel_startup.py"
+        dest: /usr/local/sbin/caddy-public-startup
+        owner: root
+        group: root
+        mode: '0644'
+
     - name: Install public ingress lifecycle unit
       ansible.builtin.copy:
         src: "{{ playbook_dir | dirname | dirname }}/compose/caddy-public/caddy-public.service"
