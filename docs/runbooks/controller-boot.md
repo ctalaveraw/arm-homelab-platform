@@ -100,3 +100,41 @@ systemd, followed by dependent units. Check the first failing guard separately.
 For rollback, restore the previous reviewed repository revision and rerun the
 same affected plays. Confirm the installed units no longer reference the new
 helper before removing it. Preserve all state and local configuration.
+
+## Public tunnel startup
+
+The connector can start before DHCP even when the storage check passes.
+The public unit waits up to 180 seconds after the guard for host IPv4
+resolution and a non-loopback route with a source address to either regional
+tunnel hostname. Each lookup has a five-second limit. This check opens no
+tunnel. Container DNS, connectivity and authentication can still fail.
+The existing Compose health checks and 900-second wait remain in effect.
+
+During an approved rollout use the public preparation play described in the
+[Zulip runbook](zulip-controller.md). It installs the helper and unit together.
+Leave activation off during preparation. An already enabled service may
+still start at boot. Verify the installed unit with systemctl cat caddy-public.
+To roll back, rerun preparation from the previous reviewed revision, confirm
+the unit has no helper reference and retain private state.
+
+On failure, before teardown, the unit inspects up to 80 connector log lines
+for six seconds at most and journals fixed categories only. Inspect locally
+with the following command.
+
+```bash
+sudo journalctl -b -u caddy-public -o short-monotonic --no-pager \
+  --grep='Tunnel host|Tunnel log|preflight FAILED|exited|unhealthy'
+```
+
+Hints can include transient errors or earlier messages. Missing hints do
+not establish a healthy tunnel. Check the earliest failure first.
+
+## Monitoring permissions after checkout
+
+A restrictive umask can recreate configuration as 0600 even when Git shows
+100644. Keep the private umask. After replacing monitoring files, check
+prometheus.yml and Grafana provisioning and dashboard files against the
+guards. Run the affected 07-prometheus.yml or 08-grafana.yml play in a
+maintenance window to enforce 0644 on its declared public files. Grafana
+also requires 0755 on its declared dashboard and provisioning directories.
+These plays can restart services. Never recursively relax checkout permissions.
