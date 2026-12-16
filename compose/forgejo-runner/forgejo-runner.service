@@ -14,8 +14,10 @@ RemainAfterExit=yes
 WorkingDirectory=/srv/platform/compose/forgejo-runner
 
 ExecStartPre=/usr/local/sbin/forgejo-runner-check-storage
+ExecStartPre=/usr/local/sbin/forgejo-runner-startup wait
 
 ExecStart=/usr/bin/docker-compose --env-file /srv/platform/compose/forgejo-runner/.env -f /srv/platform/compose/forgejo-runner/compose.yml up -d
+ExecStartPost=/usr/local/sbin/forgejo-runner-startup verify
 
 ExecStop=/usr/bin/docker-compose --env-file /srv/platform/compose/forgejo-runner/.env -f /srv/platform/compose/forgejo-runner/compose.yml down
 
