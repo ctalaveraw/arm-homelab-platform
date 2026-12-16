@@ -33,6 +33,14 @@
         group: root
         mode: '0755'
 
+    - name: Install runner startup checks
+      ansible.builtin.copy:
+        src: "{{ playbook_dir | dirname | dirname }}/compose/forgejo-runner/startup.py"
+        dest: /usr/local/sbin/forgejo-runner-startup
+        owner: root
+        group: root
+        mode: '0755'
+
     - name: Install runner systemd unit
       ansible.builtin.copy:
         src: "{{ playbook_dir | dirname | dirname }}/compose/forgejo-runner/forgejo-runner.service"

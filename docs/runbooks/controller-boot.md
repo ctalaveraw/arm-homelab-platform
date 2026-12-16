@@ -207,3 +207,22 @@ This removes only the marked platform file. Confirm the original effective
 wait policy. To restore previous private enablement separately, first restore
 valid private settings and review 11-caddy.yml before running it. Enabling
 an unconfigured unit will bring back the previous boot failure.
+
+### Runner exits during Forgejo initialization
+
+The detached server unit may finish before port 3000 opens. After the SD
+guard, the runner unit polls the server on forgejo_default for up to 120
+seconds plus the last probe. HTTP 200, 401 or 403 confirms a listener.
+Keep sign-in required. Only the registered runner can test its credentials.
+The post-start check fails the unit on an observed exit during the first
+ten seconds. Later crashes still require monitoring.
+
+Update /srv/platform to the reviewed revision and apply
+ansible/playbooks/03-forgejo-runner.yml with the controller inventory.
+An already active oneshot will not rerun its checks. When Actions is idle,
+save any needed logs before restarting forgejo-runner.service because
+its stop command removes the runner container. Check the unit journal,
+Docker status and online status in Forgejo Actions. Repeat after reboot.
+On failure, inspect the journal and runner logs locally before retrying.
+To revert, restore the prior unit from the previous revision and reload
+systemd. Leave the storage guard and registration intact.
