@@ -10,6 +10,7 @@ on:
       - 'scripts/zulip/**'
       - 'ansible/playbooks/caddy-public.yml'
       - 'scripts/ci/tests/test_controller_public_ingress.py'
+      - 'scripts/ci/tests/test_tunnel_startup.py'
       - 'scripts/ci/tests/test_zulip_controller.py'
       - 'scripts/ci/smoke-zulip-organizations.py'
       - '.github/workflows/controller-public-ingress.yml'
@@ -21,6 +22,7 @@ on:
       - 'scripts/zulip/**'
       - 'ansible/playbooks/caddy-public.yml'
       - 'scripts/ci/tests/test_controller_public_ingress.py'
+      - 'scripts/ci/tests/test_tunnel_startup.py'
       - 'scripts/ci/tests/test_zulip_controller.py'
       - 'scripts/ci/smoke-zulip-organizations.py'
       - '.github/workflows/controller-public-ingress.yml'
@@ -57,6 +59,10 @@ jobs:
       - run: >-
           python -m unittest discover -s scripts/ci/tests
           -p 'test_*controller*.py' -v
+      - name: Test tunnel startup and check the deployment play
+        run: |
+          python -m unittest discover -s scripts/ci/tests -p 'test_tunnel_startup.py' -v
+          ansible-playbook -i ansible/inventories/local.ini --syntax-check ansible/playbooks/caddy-public.yml
       - name: Prepare controller files using the deployment tasks
         run: |
           # Reproduce a private checkout and the old root-only data mount.
