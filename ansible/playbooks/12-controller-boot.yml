@@ -1,0 +1,145 @@
+---
+- import_playbook: 00-preflight.yml
+
+- name: Manage controller boot policy
+  hosts: management
+  gather_facts: false
+  become: true
+  vars:
+    wait_dir: /etc/systemd/system/systemd-networkd-wait-online.service.d
+    wait_file: "{{ wait_dir }}/zz-platform-management.conf"
+    wait_tool: /usr/lib/systemd/systemd-networkd-wait-online
+    wait_link: "{{ management_interface | default('') }}"
+    wait_seconds: "{{ management_timeout | default(180) }}"
+    wait_action: "{{ management_wait | default('preserve') }}"
+    https_action: "{{ private_https_boot | default('preserve') }}"
+
+  tasks:
+    - name: Require explicit controller policies
+      ansible.builtin.assert:
+        that:
+          - wait_action in ['preserve', 'install', 'remove']
+          - https_action in ['preserve', 'disable']
+          - inventory_hostname == 'r5c'
+          - ansible_connection == 'local'
+
+    - name: Validate and probe the selected management link before changes
+      when: wait_action == 'install'
+      block:
+        - name: Require a plain interface name and bounded timeout
+          ansible.builtin.assert:
+            that:
+              - wait_link is string
+              - wait_link is match('^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z')
+              - wait_link != 'lo'
+              - wait_seconds | string is match('^[0-9]{1,3}\Z')
+              - 1 <= wait_seconds | int <= 300
+
+        - name: Require routable IPv4 on the selected link now
+          ansible.builtin.command:
+            argv:
+              - "{{ wait_tool }}"
+              - "--interface={{ wait_link }}:routable"
+              - --ipv4
+              - --timeout=10
+          changed_when: false
+          check_mode: false
+
+    - name: Check optional private ingress before any policy change
+      when: https_action == 'disable'
+      block:
+        - name: Inspect private configuration metadata only
+          ansible.builtin.stat:
+            path: /srv/platform/compose/caddy/.env
+            get_checksum: false
+            get_mime: false
+            get_attributes: false
+          register: private_env
+
+        - name: Inspect management unit state
+          ansible.builtin.command:
+            argv: [/usr/bin/systemctl, show, caddy.service, -p, ActiveState, --value]
+          changed_when: false
+          check_mode: false
+          register: private_status
+
+        - name: Refuse to retire configured or running private ingress
+          ansible.builtin.assert:
+            that:
+              - not private_env.stat.exists
+              - private_status.stdout in ['inactive', 'failed']
+
+    - name: Protect any unrelated file at the reserved path
+      when: wait_action != 'preserve'
+      block:
+        - name: Inspect existing drop-in
+          ansible.builtin.stat:
+            path: "{{ wait_file }}"
+            get_checksum: false
+            get_mime: false
+          register: existing
+
+        - name: Require an ordinary root-owned policy file if present
+          ansible.builtin.assert:
+            that:
+              - existing.stat.isreg | default(false)
+              - existing.stat.uid == 0
+          when: existing.stat.exists
+
+        - name: Read existing policy marker
+          ansible.builtin.slurp:
+            src: "{{ wait_file }}"
+          register: previous_policy
+          no_log: true
+          when: existing.stat.exists
+
+        - name: Only replace or remove platform-owned content
+          ansible.builtin.assert:
+            that:
+              - (previous_policy.content | b64decode).startswith('# Managed by arm-homelab-platform')
+          when: existing.stat.exists
+
+    - name: Install platform wait policy
+      when: wait_action == 'install'
+      block:
+        - name: Ensure wait drop-in directory exists
+          ansible.builtin.file:
+            path: "{{ wait_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: '0755'
+
+        - name: Override earlier wait commands for the next boot
+          ansible.builtin.copy:
+            dest: "{{ wait_file }}"
+            owner: root
+            group: root
+            mode: '0644'
+            content: |
+              # Managed by arm-homelab-platform
+              [Service]
+              ExecStart=
+              ExecStart={{ wait_tool }} --interface={{ wait_link }}:routable --ipv4 --timeout={{ wait_seconds | int }}
+          notify: Reload systemd
+
+    - name: Withdraw only the platform wait drop-in
+      ansible.builtin.file:
+        path: "{{ wait_file }}"
+        state: absent
+      when: wait_action == 'remove'
+      notify: Reload systemd
+
+    - name: Apply unit definitions without restarting networking
+      ansible.builtin.meta: flush_handlers
+
+    - name: Disable only management HTTPS at boot
+      ansible.builtin.systemd_service:
+        name: caddy.service
+        enabled: false
+      when: https_action == 'disable'
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
