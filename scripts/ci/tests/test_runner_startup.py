@@ -37,9 +37,8 @@ class RunnerStartup(unittest.TestCase):
     def test_early_exit(self):
         with patch.object(startup, "time"), patch.object(
             startup, "inspect", side_effect=["running", "exited"]
-        ):
-            with self.assertRaisesRegex(SystemExit, "exited"):
-                startup.verify_runner()
+        ), self.assertRaisesRegex(SystemExit, "exited"):
+            startup.verify_runner()
 
     def test_stable(self):
         with patch.object(startup, "time"), patch.object(
