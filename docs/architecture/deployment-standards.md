@@ -163,3 +163,16 @@ Remaining standardization work includes environment-driven observability binding
 policy (SEC-014), monitoring restart/alert checks (PLAT-012/013), and isolated
 recovery (PLAT-017/018 and DR work). These are documented gaps, not changes to live
 services made by this review.
+
+## Native QuietMesh MCP
+
+QuietMesh application source is maintained in the private
+mcp-control-plane-infra repository.
+
+The quietmesh-prepare.yml playbook prepares dedicated build and runtime
+identities, eMMC release directories under /srv/apps/quietmesh-mcp and
+protected SD-backed configuration and credentials under
+/srv/storage/state/services/quietmesh-mcp.
+
+Preparation does not install credentials, start a service or register a tunnel.
+The controller owns deployment and lifecycle management.
