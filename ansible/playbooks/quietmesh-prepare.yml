@@ -1,0 +1,98 @@
+---
+- import_playbook: 00-preflight.yml
+
+- name: Prepare native QuietMesh MCP deployment
+  hosts: management
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Require local R5C inventory
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'r5c'
+          - ansible_connection == 'local'
+
+    - name: Verify canonical deployment paths
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/realpath
+          - -m
+          - "{{ item }}"
+      loop:
+        - /srv/apps/quietmesh-mcp/releases
+        - /srv/storage/state/services/quietmesh-mcp/config
+        - /srv/storage/state/services/quietmesh-mcp/trust
+        - /srv/storage/state/services/quietmesh-mcp/credentials
+        - /var/lib/quietmesh-build
+      register: canonical_paths
+      changed_when: false
+
+    - name: Reject redirected deployment paths
+      ansible.builtin.assert:
+        that:
+          - item.stdout == item.item
+      loop: "{{ canonical_paths.results }}"
+
+    - name: Create dedicated QuietMesh groups
+      ansible.builtin.group:
+        name: "{{ item }}"
+        system: true
+        state: present
+      loop:
+        - quietmesh-build
+        - quietmesh-mcp
+
+    - name: Create dedicated non-login accounts
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        group: "{{ item.name }}"
+        home: "{{ item.home }}"
+        shell: /usr/sbin/nologin
+        system: true
+        create_home: false
+        password_lock: true
+        groups: []
+        append: false
+      loop:
+        - name: quietmesh-build
+          home: /var/lib/quietmesh-build
+        - name: quietmesh-mcp
+          home: /nonexistent
+
+    - name: Prepare native application directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop:
+        - /srv/apps
+        - /srv/apps/quietmesh-mcp
+        - /srv/apps/quietmesh-mcp/releases
+
+    - name: Prepare isolated build workspace
+      ansible.builtin.file:
+        path: /var/lib/quietmesh-build
+        state: directory
+        owner: quietmesh-build
+        group: quietmesh-build
+        mode: '0700'
+
+    - name: Prepare protected SD-backed service directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+      loop:
+        - /srv/storage/state/services/quietmesh-mcp
+        - /srv/storage/state/services/quietmesh-mcp/config
+        - /srv/storage/state/services/quietmesh-mcp/trust
+        - /srv/storage/state/services/quietmesh-mcp/credentials
+
+    - name: Report preparation outcome
+      ansible.builtin.debug:
+        msg: QuietMesh prepared. No service or tunnel has been started.
