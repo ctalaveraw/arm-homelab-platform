@@ -1,0 +1,77 @@
+---
+- import_playbook: quietmesh-prepare.yml
+
+- name: Deploy native QuietMesh tunnel
+  hosts: management
+  gather_facts: false
+  become: true
+
+  vars:
+    quietmesh_release_path: "/srv/apps/quietmesh-mcp/releases/{{ quietmesh_release_sha }}"
+    quietmesh_evidence_path: "/srv/storage/state/services/quietmesh-mcp/evidence/{{ quietmesh_evidence_filename }}"
+
+  tasks:
+    - name: Validate explicit activation inputs
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'r5c'
+          - ansible_connection == 'local'
+          - (quietmesh_release_sha | default('')) is match('^[a-f0-9]{40}$')
+          - (quietmesh_evidence_filename | default('')) is match('^[A-Za-z0-9._-]+[.]json$')
+          - quietmesh_activate | default(false) | bool
+
+    - name: Install native tunnel lifecycle helper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir | dirname | dirname }}/scripts/quietmesh/runtime.sh"
+        dest: /usr/local/sbin/quietmesh-runtime
+        owner: root
+        group: root
+        mode: '0755'
+      register: quietmesh_helper
+
+    - name: Install fixed stdio launcher entry points
+      ansible.builtin.file:
+        src: /usr/local/sbin/quietmesh-runtime
+        dest: "/usr/local/sbin/{{ item }}"
+        state: link
+      loop:
+        - quietmesh-pve-stdio
+        - quietmesh-evidence-stdio
+      register: quietmesh_links
+
+    - name: Verify protected state before activation
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/quietmesh-runtime
+          - guard
+      environment:
+        QUIETMESH_RELEASE: "{{ quietmesh_release_path }}"
+        QUIETMESH_EVIDENCE: "{{ quietmesh_evidence_path }}"
+      changed_when: false
+
+    - name: Install pinned release systemd unit
+      ansible.builtin.template:
+        src: quietmesh-mcp.service.j2
+        dest: /etc/systemd/system/quietmesh-mcp.service
+        owner: root
+        group: root
+        mode: '0644'
+      register: quietmesh_unit
+
+    - name: Validate installed systemd unit
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemd-analyze
+          - verify
+          - /etc/systemd/system/quietmesh-mcp.service
+      changed_when: false
+
+    - name: Reconcile tunnel lifecycle
+      ansible.builtin.systemd_service:
+        name: quietmesh-mcp.service
+        daemon_reload: "{{ quietmesh_unit.changed }}"
+        state: >-
+          {{ 'restarted' if (quietmesh_helper.changed or quietmesh_links.changed
+          or quietmesh_unit.changed or (quietmesh_restart | default(false) | bool))
+          else 'started' }}
+        enabled: "{{ (quietmesh_enable | bool) if quietmesh_enable is defined else omit }}"

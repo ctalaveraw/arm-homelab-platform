@@ -1,0 +1,48 @@
+[Unit]
+Description=QuietMesh MCP tunnel
+Wants=network-online.target
+After=network-online.target srv-storage-state.mount
+RequiresMountsFor=/srv/storage/state
+BindsTo=srv-storage-state.mount
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=quietmesh-mcp
+Group=quietmesh-mcp
+UMask=0077
+
+RuntimeDirectory=quietmesh-mcp
+RuntimeDirectoryMode=0700
+
+Environment=QUIETMESH_RELEASE={{ quietmesh_release_path }}
+Environment=QUIETMESH_EVIDENCE={{ quietmesh_evidence_path }}
+
+LoadCredential=pve.toml:/srv/storage/state/services/quietmesh-mcp/config/pve.toml
+LoadCredential=token:/srv/storage/state/services/quietmesh-mcp/credentials/pve-token
+LoadCredential=ca.pem:/srv/storage/state/services/quietmesh-mcp/trust/ca.pem
+LoadCredential=tunnel-id:/srv/storage/state/services/quietmesh-mcp/config/tunnel-id
+LoadCredential=openai-tunnel-key:/srv/storage/state/services/quietmesh-mcp/credentials/openai-tunnel-key
+LoadCredential=evidence.json:{{ quietmesh_evidence_path }}
+
+ExecStartPre=+/usr/local/sbin/quietmesh-runtime guard
+ExecStart=/usr/local/sbin/quietmesh-runtime start
+ExecStartPost=/usr/local/sbin/quietmesh-runtime ready
+
+TimeoutStartSec=120
+TimeoutStopSec=30
+
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
