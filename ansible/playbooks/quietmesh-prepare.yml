@@ -34,6 +34,12 @@
           - item.stdout == item.item
       loop: "{{ canonical_paths.results }}"
 
+    - name: Install QuietMesh build prerequisites
+      ansible.builtin.apt:
+        name:
+          - make
+        state: present
+
     - name: Create dedicated QuietMesh groups
       ansible.builtin.group:
         name: "{{ item }}"
