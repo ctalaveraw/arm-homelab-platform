@@ -51,7 +51,7 @@
 
     - name: Install pinned release systemd unit
       ansible.builtin.template:
-        src: quietmesh-mcp.service.j2
+        src: "{{ playbook_dir | dirname }}/templates/quietmesh-mcp.service.j2"
         dest: /etc/systemd/system/quietmesh-mcp.service
         owner: root
         group: root
@@ -62,6 +62,7 @@
       ansible.builtin.command:
         argv:
           - /usr/bin/systemd-analyze
+          - --generators
           - verify
           - /etc/systemd/system/quietmesh-mcp.service
       changed_when: false
@@ -69,7 +70,7 @@
     - name: Reconcile tunnel lifecycle
       ansible.builtin.systemd_service:
         name: quietmesh-mcp.service
-        daemon_reload: "{{ quietmesh_unit.changed }}"
+        daemon_reload: true
         state: >-
           {{ 'restarted' if (quietmesh_helper.changed or quietmesh_links.changed
           or quietmesh_unit.changed or (quietmesh_restart | default(false) | bool))
