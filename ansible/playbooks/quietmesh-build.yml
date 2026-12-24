@@ -1,0 +1,36 @@
+---
+- import_playbook: quietmesh-prepare.yml
+
+- name: Build and seal a pinned native QuietMesh release
+  hosts: management
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Validate explicit build inputs
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'r5c'
+          - ansible_connection == 'local'
+          - (quietmesh_release_sha | default('')) is match('^[a-f0-9]{40}$')
+          - (quietmesh_archive_sha256 | default('')) is match('^[a-f0-9]{64}$')
+          - >-
+            (quietmesh_archive | default('')) is
+            match('^/home/runner/quietmesh-[a-f0-9]{40}-[A-Za-z0-9]+[.]tar[.]gz$')
+          - (quietmesh_uv_path | default('')) | length > 0
+
+    - name: Build release without changing tunnel lifecycle
+      ansible.builtin.command:
+        argv:
+          - /bin/bash
+          - "{{ playbook_dir | dirname | dirname }}/scripts/quietmesh/build-release.sh"
+          - "{{ quietmesh_release_sha }}"
+          - "{{ quietmesh_archive }}"
+          - "{{ quietmesh_archive_sha256 }}"
+          - "{{ quietmesh_uv_path }}"
+      register: quietmesh_build_result
+      changed_when: "'PASS sealed release:' in quietmesh_build_result.stdout"
+
+    - name: Report release build output
+      ansible.builtin.debug:
+        var: quietmesh_build_result.stdout_lines
