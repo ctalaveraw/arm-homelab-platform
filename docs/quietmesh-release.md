@@ -1,0 +1,72 @@
+# Native QuietMesh release build
+
+The ARM platform owns the host build and service lifecycle; the MCP repository
+owns application code, dependency locks and application tests. The build
+stage does **not** activate a release or touch the running tunnel.
+
+## 1. Stage a reviewed Git commit
+
+On the development workstation, update the ARM and MCP repositories to their
+reviewed commits. From the ARM repository, run in the foreground:
+
+```sh
+bash scripts/quietmesh/stage-release.sh /path/to/mcp-control-plane-infra FULL_COMMIT_SHA
+```
+
+The helper creates a Git archive of that commit (not the working tree),
+computes SHA-256, sends it to the existing controller runner account using
+strict SSH host identity checking, and prints the exact release SHA, archive
+path and digest. Authenticate normally in this foreground process. Do not
+put interactive SSH or sudo commands inside a piped or background heredoc.
+No secrets or local virtual environment are transferred.
+
+## 2. Build on the R5C
+
+On the GitOps controller, from /srv/platform:
+
+```sh
+sudo -v
+ansible-playbook -K ansible/playbooks/quietmesh-build.yml \
+  -e quietmesh_release_sha=FULL_COMMIT_SHA \
+  -e quietmesh_archive=/home/runner/quietmesh-FULL_COMMIT_SHA-UNIQUE.tar.gz \
+  -e quietmesh_archive_sha256=PRINTED_SHA256 \
+  -e quietmesh_uv_path=/absolute/path/to/existing/uv
+```
+
+Use the values printed by the workstation helper. The uv executable must be
+the existing pinned 0.13.9 builder tool under /var/lib/quietmesh-build, or
+/usr/local/bin/uv. The playbook does not fetch or execute uv as root.
+
+The build needs the existing controller prerequisites and sufficient disk
+space. It verifies the pinned archive checksum, embedded Git archive commit,
+regular file types, bounded size and paths. It rejects symlinks, hardlinks,
+device files, path traversal, duplicate names and preexisting environments.
+The builder installs the locked development dependencies, runs make check,
+then installs production dependencies only. A unique cache and copy link
+mode prevent sealing from changing ownership of shared cache inodes.
+
+The release is built at its final versioned path (virtual environment scripts
+can contain absolute paths). It is not usable by the runtime until sealed.
+Root checks for multiply-linked files and special files, seals the release
+as root:quietmesh-mcp, tests imports as the runtime user, and publishes a
+receipt only after successful validation. Repeating the identical build
+with a valid receipt is a no-op. A failed build is retained below the
+root-owned application directory for diagnosis and is never activated.
+The existing running service and protected state are not modified.
+
+## 3. Activate separately
+
+After the build reports PASS sealed release, use the existing
+quietmesh-deploy.yml with the reviewed release SHA and existing protected
+deployment variables. Explicit activation is required. Validate the TLS,
+service health, exact MCP catalog and both host observation targets from
+the running gateway before changing collectors.
+
+If the release introduces a collector schema, deploy the backward-compatible
+gateway first, then update the PVE/PBS collectors through their existing
+pinned, operator-authorized paths. This build helper does not transfer
+privileged collector files or grant additional remote rights.
+
+For rollback, use the previous sealed release SHA with the existing
+deployment playbook. No automatic activation or recovery mutation is part
+of the build stage.
