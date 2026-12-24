@@ -18,6 +18,8 @@ RuntimeDirectoryMode=0700
 
 Environment=QUIETMESH_RELEASE={{ quietmesh_release_path }}
 Environment=QUIETMESH_EVIDENCE={{ quietmesh_evidence_path }}
+Environment=QUIETMESH_UNIFIED={{ 'yes' if quietmesh_unified | default(false) | bool else 'no' }}
+Environment=QUIETMESH_OBSERVATION_TARGETS={{ quietmesh_observation_targets | default([]) | join(',') }}
 
 LoadCredential=pve.toml:/srv/storage/state/services/quietmesh-mcp/config/pve.toml
 LoadCredential=token:/srv/storage/state/services/quietmesh-mcp/credentials/pve-token
@@ -25,6 +27,13 @@ LoadCredential=ca.pem:/srv/storage/state/services/quietmesh-mcp/trust/ca.pem
 LoadCredential=tunnel-id:/srv/storage/state/services/quietmesh-mcp/config/tunnel-id
 LoadCredential=openai-tunnel-key:/srv/storage/state/services/quietmesh-mcp/credentials/openai-tunnel-key
 LoadCredential=evidence.json:{{ quietmesh_evidence_path }}
+{% if quietmesh_observation_targets | default([]) | length > 0 %}
+LoadCredential=targets.json:/srv/storage/state/services/quietmesh-mcp/observations/targets.json
+{% for target in quietmesh_observation_targets %}
+LoadCredential={{ target }}.key:/srv/storage/state/services/quietmesh-mcp/observations/{{ target }}.key
+LoadCredential={{ target }}.known_hosts:/srv/storage/state/services/quietmesh-mcp/observations/{{ target }}.known_hosts
+{% endfor %}
+{% endif %}
 
 ExecStartPre=+/usr/local/sbin/quietmesh-runtime guard
 ExecStart=/usr/local/sbin/quietmesh-runtime start

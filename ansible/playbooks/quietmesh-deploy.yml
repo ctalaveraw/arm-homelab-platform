@@ -19,6 +19,8 @@
           - (quietmesh_release_sha | default('')) is match('^[a-f0-9]{40}$')
           - (quietmesh_evidence_filename | default('')) is match('^[A-Za-z0-9._-]+[.]json$')
           - quietmesh_activate | default(false) | bool
+          - (quietmesh_observation_targets | default([]) | difference(['pve', 'pbs']) | length) == 0
+          - (quietmesh_observation_targets | default([]) | length == 0) or (quietmesh_unified | default(false) | bool)
 
     - name: Install native tunnel lifecycle helper
       ansible.builtin.copy:
@@ -37,6 +39,7 @@
       loop:
         - quietmesh-pve-stdio
         - quietmesh-evidence-stdio
+        - quietmesh-unified-stdio
       register: quietmesh_links
 
     - name: Verify protected state before activation
@@ -47,6 +50,8 @@
       environment:
         QUIETMESH_RELEASE: "{{ quietmesh_release_path }}"
         QUIETMESH_EVIDENCE: "{{ quietmesh_evidence_path }}"
+        QUIETMESH_UNIFIED: "{{ 'yes' if quietmesh_unified | default(false) | bool else 'no' }}"
+        QUIETMESH_OBSERVATION_TARGETS: "{{ quietmesh_observation_targets | default([]) | join(',') }}"
       changed_when: false
 
     - name: Install pinned release systemd unit

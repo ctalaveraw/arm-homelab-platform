@@ -40,6 +40,10 @@ guard() {
        -x "$release/scripts/quietmesh-evidence" ]] ||
         die "Missing launchers"
 
+    if [[ ${QUIETMESH_UNIFIED:-no} == yes ]]; then
+        [[ -x "$release/scripts/quietmesh-unified" ]] || die "Missing unified launcher"
+    fi
+
     local file
 
     for file in \
@@ -57,6 +61,23 @@ guard() {
         [[ "$(stat -c '%U:%G %a %h' "$file")" == "root:root 600 1" ]] ||
             die "Invalid protected file metadata"
     done
+
+    if [[ -n ${QUIETMESH_OBSERVATION_TARGETS:-} ]]; then
+        [[ ${QUIETMESH_UNIFIED:-no} == yes ]] || die "Observations require unified mode"
+        [[ $QUIETMESH_OBSERVATION_TARGETS =~ ^(pve|pbs)(,(pve|pbs))?$ ]] || die "Invalid targets"
+        local target
+        local -a targets
+        IFS=, read -r -a targets <<< "$QUIETMESH_OBSERVATION_TARGETS"
+        local -a observation_files=(targets.json)
+        for target in "${targets[@]}"; do
+            observation_files+=("$target.key" "$target.known_hosts")
+        done
+        for file in "${observation_files[@]}"; do
+            file="$STATE/observations/$file"
+            [[ -f "$file" && "$(realpath -e "$file")" == "$file" &&
+                "$(stat -c '%U:%G %a %h' "$file")" == "root:root 600 1" ]] || die "Invalid observation credential"
+        done
+    fi
 
     [[ "$(realpath -e "$CLIENT")" == "$CLIENT" &&
        "$(stat -c '%U:%G %a' "$CLIENT")" == "root:root 755" ]] ||
@@ -88,6 +109,28 @@ start() {
     install -m 0400 "$creds/ca.pem" "$RUN/gateway/ca.pem"
     install -m 0400 "$creds/evidence.json" "$RUN/evidence.json"
 
+    if [[ -n ${QUIETMESH_OBSERVATION_TARGETS:-} ]]; then
+        install -d -m 0700 "$RUN/observations"
+        install -m 0400 "$creds/targets.json" "$RUN/observations/targets.json"
+        local target
+        local -a targets
+        IFS=, read -r -a targets <<< "$QUIETMESH_OBSERVATION_TARGETS"
+        for target in "${targets[@]}"; do
+            install -m 0400 "$creds/$target.key" "$RUN/observations/$target.key"
+            install -m 0400 "$creds/$target.known_hosts" "$RUN/observations/$target.known_hosts"
+        done
+    fi
+
+    local -a channels
+    if [[ ${QUIETMESH_UNIFIED:-no} == yes ]]; then
+        channels=(--control-plane.poll-channel main
+            --mcp.command "command=/usr/local/sbin/quietmesh-unified-stdio,channel=main")
+    else
+        channels=(--control-plane.poll-channel main --control-plane.poll-channel evidence
+            --mcp.command "command=/usr/local/sbin/quietmesh-pve-stdio,channel=main"
+            --mcp.command "command=/usr/local/sbin/quietmesh-evidence-stdio,channel=evidence")
+    fi
+
     printf '%s\n' "${QUIETMESH_RELEASE:?}" > "$RUN/release"
 
     exec env -i \
@@ -97,10 +140,7 @@ start() {
         CONTROL_PLANE_TUNNEL_ID="$id" \
         "$CLIENT" run \
         --control-plane.api-key "file:$creds/openai-tunnel-key" \
-        --control-plane.poll-channel main \
-        --control-plane.poll-channel evidence \
-        --mcp.command "command=/usr/local/sbin/quietmesh-pve-stdio,channel=main" \
-        --mcp.command "command=/usr/local/sbin/quietmesh-evidence-stdio,channel=evidence" \
+        "${channels[@]}" \
         --mcp.stdio-failure-policy exit \
         --health.listen-addr 127.0.0.1:0 \
         --health.url-file "$RUN/health.url"
@@ -137,6 +177,14 @@ ready() {
 }
 
 case "${0##*/}" in
+    quietmesh-unified-stdio)
+        release="$(cat "$RUN/release")"
+        if [[ -n ${QUIETMESH_OBSERVATION_TARGETS:-} || -f "$RUN/observations/targets.json" ]]; then
+            exec "$release/scripts/quietmesh-unified" "$RUN/gateway" "$RUN/evidence.json" "$RUN/observations"
+        fi
+        exec "$release/scripts/quietmesh-unified" "$RUN/gateway" "$RUN/evidence.json"
+        ;;
+
     quietmesh-pve-stdio)
         release="$(cat "$RUN/release")"
         exec "$release/scripts/quietmesh-managed" "$RUN/gateway"
