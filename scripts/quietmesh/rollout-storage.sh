@@ -8,6 +8,7 @@ revision=$1 archive=$2 digest=$3 uv=$4 evidence=$5
 [[ $(hostname -s) == home-phy-srv-deb-gitops-controller-01 && $(id -un) == runner ]] || die "Run as controller runner"
 [[ -t 0 && -t 1 ]] || die "Run in foreground terminal, not heredoc"
 [[ $revision =~ ^[a-f0-9]{40}$ && $digest =~ ^[a-f0-9]{64}$ && $evidence =~ ^[A-Za-z0-9._-]+\.json$ ]] || die "Invalid rollout inputs"
+[[ ${QUIETMESH_PROVISION_PBS_AUDIT:-no} == yes ]] || die "Set QUIETMESH_PROVISION_PBS_AUDIT=yes to approve the dedicated vault-01 audit identity"
 cd /srv/platform
 [[ -z $(git status --porcelain) ]] || die "Platform checkout modified"
 sudo -v
@@ -24,12 +25,12 @@ print(json.dumps(dict(quietmesh_release_sha=sha,quietmesh_archive=archive,
 PY
 ansible-playbook -K ansible/playbooks/quietmesh-build.yml -e "@$work/deploy.json"
 release=/srv/apps/quietmesh-mcp/releases/$revision
-for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-host-observer-lvm; do
+for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-host-observer-lvm scripts/configure-pbs-audit; do
     # Redirection intentionally runs as runner into its private staging directory.
     # shellcheck disable=SC2024
     sudo -u quietmesh-mcp cat "$release/$item" >"$work/${item##*/}"
 done
-(cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm > SHA256SUMS)
+(cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm configure-pbs-audit > SHA256SUMS)
 source_digest=$(sha256sum "$work/host_observe.py" | cut -d' ' -f1)
 # Preserve the previous controller unit/helper for activation rollback.
 rollback=$(sudo mktemp -d /root/quietmesh-rollout.XXXXXXXX)
@@ -64,7 +65,10 @@ for role in pve pbs; do
     # Fixed, validated revision expands locally into the remote path.
     # shellcheck disable=SC2029
     ssh "${ssh_options[@]}" "root@$host" "umask 077; mkdir -p '$remote'; test ! -L '$remote'"
-    scp "${ssh_options[@]}" "$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/SHA256SUMS" "root@$host:$remote/"
+    scp "${ssh_options[@]}" "$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/configure-pbs-audit" "$work/SHA256SUMS" "root@$host:$remote/"
+    if [[ $role == pbs ]]; then
+        ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash configure-pbs-audit --provision-vault-audit"
+    fi
     ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash upgrade-host-observer '$role' '$expected' '$remote/host_observe.py' '$source_digest'"
     if [[ $role == pbs ]]; then
         ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && bash enable-host-observer-lvm '$expected' pbs"
@@ -74,3 +78,4 @@ echo "=== LOCAL LIVE MCP ACCEPTANCE ==="
 sudo -u quietmesh-mcp -- /bin/bash -c 'cd "$1" && exec .venv/bin/python -B -m ops.observer_probe --extended /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations' _ "$release"
 sudo systemctl show quietmesh-mcp.service -p MainPID -p NRestarts -p ActiveState -p UnitFileState
 echo "PASS deployment complete; review section errors before declaring acceptance"
+
