@@ -45,7 +45,7 @@ if ! ansible-playbook -K ansible/playbooks/quietmesh-deploy.yml -e "@$work/deplo
 fi
 sudo systemctl is-active --quiet quietmesh-mcp.service || die "Tunnel inactive"
 # Root SSH is the operator's existing access, not the MCP observation key.
-# Existing known_hosts entries must already be independently verified.
+# Use the already-pinned observer public host keys; never use its private key.
 for role in pve pbs; do
     if [[ $role == pve ]]; then
         host=10.0.0.3
@@ -55,11 +55,17 @@ for role in pve pbs; do
         expected=proxmox-backup-server-01
     fi
     remote="/root/quietmesh-rollout-$revision"
-    ssh -o StrictHostKeyChecking=yes "root@$host" "umask 077; mkdir -p '$remote'; test ! -L '$remote'"
-    scp -o StrictHostKeyChecking=yes "$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/SHA256SUMS" "root@$host:$remote/"
-    ssh -t -o StrictHostKeyChecking=yes "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash upgrade-host-observer '$role' '$expected' '$remote/host_observe.py' '$source_digest'"
+    # The destination is a runner-owned private staging file, by design.
+    # shellcheck disable=SC2024
+    sudo cat "/srv/storage/state/services/quietmesh-mcp/observations/$role.known_hosts" >"$work/$role.known_hosts"
+    ssh-keygen -F "$host" -f "$work/$role.known_hosts" >/dev/null || die "Missing pinned host key for $role"
+    ssh_options=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$work/$role.known_hosts"
+        -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519)
+    ssh "${ssh_options[@]}" "root@$host" "umask 077; mkdir -p '$remote'; test ! -L '$remote'"
+    scp "${ssh_options[@]}" "$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/SHA256SUMS" "root@$host:$remote/"
+    ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash upgrade-host-observer '$role' '$expected' '$remote/host_observe.py' '$source_digest'"
     if [[ $role == pbs ]]; then
-        ssh -t -o StrictHostKeyChecking=yes "root@$host" "cd '$remote' && bash enable-host-observer-lvm '$expected' pbs"
+        ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && bash enable-host-observer-lvm '$expected' pbs"
     fi
 done
 echo "=== LOCAL LIVE MCP ACCEPTANCE ==="
