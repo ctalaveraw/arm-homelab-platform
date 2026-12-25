@@ -4,6 +4,40 @@ The ARM platform owns the host build and service lifecycle; the MCP repository
 owns application code, dependency locks and application tests. The build
 stage does **not** activate a release or touch the running tunnel.
 
+## One-command approved storage rollout
+
+After reviewing and merging the MCP and platform PRs, on the development
+workstation update the ARM checkout to main and run in a foreground terminal:
+
+```sh
+bash scripts/quietmesh/stage-release.sh --rollout /path/to/mcp-control-plane-infra
+```
+
+This explicit rollout mode fetches MCP main from the existing canonical
+GitHub remote (github or origin), resolves the immutable commit, archives
+only tracked source, computes the source SHA-256 and transfers the archive
+with SSH host identity checking. It opens a foreground controller SSH
+session, fast-forwards the clean platform main checkout, and calls the
+existing storage rollout helper. Its build, activation, observer upgrades,
+dedicated PBS audit identity provisioning, PBS LVM opt-in and local acceptance
+checks remain unchanged. Normal SSH/sudo authentication remains interactive.
+The optional third argument is a full reviewed commit SHA on fetched main.
+
+If both repositories already exist on the controller, run the same command
+there as runner from /srv/platform; the archive is staged locally, without
+a self-SSH session. The helper does not install Git credentials or clone the
+private MCP repository for the operator. It needs existing access to both
+repositories, pinned host keys and the existing site setup.
+
+The current site's defaults are the already-installed uv builder and
+pve01-install-media-20261220.json. Override them with QUIETMESH_UV_PATH and
+QUIETMESH_EVIDENCE_FILENAME if those locations change. The build still
+checks the pinned uv version and archive identity independently. The
+staged archive and printed receipt remain available on the controller if
+rollout fails. No passwords or API tokens are passed as arguments.
+
+The manual build-only and activation workflows below remain available.
+
 ## 1. Stage a reviewed Git commit
 
 On the development workstation, update the ARM and MCP repositories to their
