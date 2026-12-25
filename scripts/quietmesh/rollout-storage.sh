@@ -61,6 +61,8 @@ for role in pve pbs; do
     ssh-keygen -F "$host" -f "$work/$role.known_hosts" >/dev/null || die "Missing pinned host key for $role"
     ssh_options=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$work/$role.known_hosts"
         -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519)
+    # Fixed, validated revision expands locally into the remote path.
+    # shellcheck disable=SC2029
     ssh "${ssh_options[@]}" "root@$host" "umask 077; mkdir -p '$remote'; test ! -L '$remote'"
     scp "${ssh_options[@]}" "$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/SHA256SUMS" "root@$host:$remote/"
     ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash upgrade-host-observer '$role' '$expected' '$remote/host_observe.py' '$source_digest'"
