@@ -18,6 +18,7 @@ RuntimeDirectoryMode=0700
 
 Environment=QUIETMESH_RELEASE={{ quietmesh_release_path }}
 Environment=QUIETMESH_EVIDENCE={{ quietmesh_evidence_path }}
+Environment=QUIETMESH_EXTENDED_PVE={{ 'yes' if quietmesh_extended_pve | default(false) | bool else 'no' }}
 Environment=QUIETMESH_UNIFIED={{ 'yes' if quietmesh_unified | default(false) | bool else 'no' }}
 Environment=QUIETMESH_OBSERVATION_TARGETS={{ quietmesh_observation_targets | default([]) | join(',') }}
 

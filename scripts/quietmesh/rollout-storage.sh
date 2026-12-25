@@ -1,0 +1,76 @@
+#!/bin/bash
+# Run in a foreground interactive SSH session as runner on the R5C.
+set -euo pipefail
+umask 077
+die() { echo "FAIL: $*" >&2; exit 1; }
+[[ $# == 5 ]] || die "Usage: rollout-storage.sh SHA ARCHIVE SHA256 UV_PATH EVIDENCE_FILENAME"
+revision=$1 archive=$2 digest=$3 uv=$4 evidence=$5
+[[ $(hostname -s) == home-phy-srv-deb-gitops-controller-01 && $(id -un) == runner ]] || die "Run as controller runner"
+[[ -t 0 && -t 1 ]] || die "Run in foreground terminal, not heredoc"
+[[ $revision =~ ^[a-f0-9]{40}$ && $digest =~ ^[a-f0-9]{64}$ && $evidence =~ ^[A-Za-z0-9._-]+\.json$ ]] || die "Invalid rollout inputs"
+cd /srv/platform
+[[ -z $(git status --porcelain) ]] || die "Platform checkout modified"
+sudo -v
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+python3 - "$revision" "$archive" "$digest" "$uv" "$evidence" >"$work/deploy.json" <<'PY'
+import json,sys
+sha,archive,digest,uv,evidence=sys.argv[1:]
+print(json.dumps(dict(quietmesh_release_sha=sha,quietmesh_archive=archive,
+    quietmesh_archive_sha256=digest,quietmesh_uv_path=uv,
+    quietmesh_evidence_filename=evidence,quietmesh_activate=True,
+    quietmesh_unified=True,quietmesh_extended_pve=True,quietmesh_enable=True,
+    quietmesh_observation_targets=["pve","pbs"])))
+PY
+ansible-playbook -K ansible/playbooks/quietmesh-build.yml -e "@$work/deploy.json"
+release=/srv/apps/quietmesh-mcp/releases/$revision
+for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-host-observer-lvm; do
+    # Redirection intentionally runs as runner into its private staging directory.
+    # shellcheck disable=SC2024
+    sudo -u quietmesh-mcp cat "$release/$item" >"$work/${item##*/}"
+done
+(cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm > SHA256SUMS)
+source_digest=$(sha256sum "$work/host_observe.py" | cut -d' ' -f1)
+# Preserve the previous controller unit/helper for activation rollback.
+rollback=$(sudo mktemp -d /root/quietmesh-rollout.XXXXXXXX)
+sudo cp -p /etc/systemd/system/quietmesh-mcp.service "$rollback/unit"
+sudo cp -p /usr/local/sbin/quietmesh-runtime "$rollback/runtime"
+echo "Controller rollback: $rollback"
+if ! ansible-playbook -K ansible/playbooks/quietmesh-deploy.yml -e "@$work/deploy.json"; then
+    sudo install -m 0644 "$rollback/unit" /etc/systemd/system/quietmesh-mcp.service
+    sudo install -m 0755 "$rollback/runtime" /usr/local/sbin/quietmesh-runtime
+    sudo systemctl daemon-reload
+    sudo systemctl restart quietmesh-mcp.service
+    die "Activation failed; previous controller service restored"
+fi
+sudo systemctl is-active --quiet quietmesh-mcp.service || die "Tunnel inactive"
+# Root SSH is the operator's existing access, not the MCP observation key.
+# Use the already-pinned observer public host keys; never use its private key.
+for role in pve pbs; do
+    if [[ $role == pve ]]; then
+        host=10.0.0.3
+        expected=phy-home-srv-deb-proxmox-01
+    else
+        host=10.0.0.121
+        expected=proxmox-backup-server-01
+    fi
+    remote="/root/quietmesh-rollout-$revision"
+    # The destination is a runner-owned private staging file, by design.
+    # shellcheck disable=SC2024
+    sudo cat "/srv/storage/state/services/quietmesh-mcp/observations/$role.known_hosts" >"$work/$role.known_hosts"
+    ssh-keygen -F "$host" -f "$work/$role.known_hosts" >/dev/null || die "Missing pinned host key for $role"
+    ssh_options=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$work/$role.known_hosts"
+        -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519)
+    # Fixed, validated revision expands locally into the remote path.
+    # shellcheck disable=SC2029
+    ssh "${ssh_options[@]}" "root@$host" "umask 077; mkdir -p '$remote'; test ! -L '$remote'"
+    scp "${ssh_options[@]}" "$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/SHA256SUMS" "root@$host:$remote/"
+    ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash upgrade-host-observer '$role' '$expected' '$remote/host_observe.py' '$source_digest'"
+    if [[ $role == pbs ]]; then
+        ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && bash enable-host-observer-lvm '$expected' pbs"
+    fi
+done
+echo "=== LOCAL LIVE MCP ACCEPTANCE ==="
+sudo -u quietmesh-mcp -- /bin/bash -c 'cd "$1" && exec .venv/bin/python -B -m ops.observer_probe --extended /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations' _ "$release"
+sudo systemctl show quietmesh-mcp.service -p MainPID -p NRestarts -p ActiveState -p UnitFileState
+echo "PASS deployment complete; review section errors before declaring acceptance"

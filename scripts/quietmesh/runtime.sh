@@ -105,6 +105,29 @@ start() {
     install -d -m 0700 "$RUN/gateway"
 
     install -m 0400 "$creds/pve.toml" "$RUN/gateway/pve.toml"
+    if [[ ${QUIETMESH_EXTENDED_PVE:-no} == yes ]]; then
+        # Only the service-private copy changes; persistent credentials stay untouched.
+        /usr/bin/python3 -I - "$RUN/gateway/pve.toml" <<'PYTHON'
+import json
+import os
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+path = Path(sys.argv[1])
+with path.open("rb") as handle:
+    cfg = tomllib.load(handle)
+assert set(cfg) == {"origin", "nodes", "tools", "token_id"}
+assert isinstance(cfg["tools"], list)
+cfg["tools"] = sorted(set(cfg["tools"]) | {"vm_config", "tasks_list"})
+with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+    for key, value in cfg.items():
+        handle.write(f"{key} = {json.dumps(value)}\n")
+    os.fchmod(handle.fileno(), 0o400)
+    temporary = handle.name
+os.replace(temporary, path)
+PYTHON
+    fi
     install -m 0400 "$creds/token" "$RUN/gateway/token"
     install -m 0400 "$creds/ca.pem" "$RUN/gateway/ca.pem"
     install -m 0400 "$creds/evidence.json" "$RUN/evidence.json"

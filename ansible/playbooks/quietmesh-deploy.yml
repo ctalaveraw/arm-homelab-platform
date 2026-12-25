@@ -19,6 +19,7 @@
           - (quietmesh_release_sha | default('')) is match('^[a-f0-9]{40}$')
           - (quietmesh_evidence_filename | default('')) is match('^[A-Za-z0-9._-]+[.]json$')
           - quietmesh_activate | default(false) | bool
+          - not (quietmesh_extended_pve | default(false) | bool) or (quietmesh_unified | default(false) | bool)
           - (quietmesh_observation_targets | default([]) | difference(['pve', 'pbs']) | length) == 0
           - (quietmesh_observation_targets | default([]) | length == 0) or (quietmesh_unified | default(false) | bool)
 
