@@ -14,7 +14,8 @@ bash scripts/quietmesh/stage-release.sh --rollout /path/to/mcp-control-plane-inf
 ```
 
 This explicit rollout mode fetches MCP main from the existing canonical
-GitHub remote (github or origin), resolves the immutable commit, archives
+GitHub remote (github or origin), accepts repository-specific SSH aliases only
+when OpenSSH resolves them to github.com or ssh.github.com, resolves the immutable commit, archives
 only tracked source, computes the source SHA-256 and transfers the archive
 with SSH host identity checking. It opens a foreground controller SSH
 session, fast-forwards the clean platform main checkout, and calls the

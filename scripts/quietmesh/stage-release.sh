@@ -24,11 +24,24 @@ if [[ $rollout == yes ]]; then
         remote=origin
     fi
     url=$(git -C "$repo" remote get-url "$remote")
+    # SSH aliases are normal for separate GitHub deploy keys. Validate the
+    # exact repository path and the effective OpenSSH hostname, not the alias.
     case "$url" in
-        https://github.com/ctalaveraw/mcp-control-plane-infra|https://github.com/ctalaveraw/mcp-control-plane-infra.git|\
-        git@github.com:ctalaveraw/mcp-control-plane-infra.git|git@github:ctalaveraw/mcp-control-plane-infra.git|\
-        git@github-mcp:ctalaveraw/mcp-control-plane-infra.git|ssh://git@github.com/ctalaveraw/mcp-control-plane-infra.git) ;;
-        *) die "Expected canonical MCP GitHub remote" ;;
+        https://github.com/ctalaveraw/mcp-control-plane-infra|https://github.com/ctalaveraw/mcp-control-plane-infra.git) ;;
+        *)
+            if [[ $url =~ ^git@([A-Za-z0-9][A-Za-z0-9.-]*):ctalaveraw/mcp-control-plane-infra(\.git)?$ ]]; then
+                alias_host=${BASH_REMATCH[1]}
+            elif [[ $url =~ ^ssh://git@([A-Za-z0-9][A-Za-z0-9.-]*)(:(22|443))?/ctalaveraw/mcp-control-plane-infra(\.git)?$ ]]; then
+                alias_host=${BASH_REMATCH[1]}
+            else
+                die "Expected canonical MCP GitHub repository URL (remote: $remote)"
+            fi
+            resolved=$(ssh -G -l git "$alias_host" 2>/dev/null | awk '$1 == "hostname" {print $2}')
+            case "$resolved" in
+                github.com|ssh.github.com) ;;
+                *) die "MCP Git SSH alias does not resolve to GitHub (remote: $remote)" ;;
+            esac
+            ;;
     esac
     git -C "$repo" fetch --no-tags "$remote" refs/heads/main
     tip=$(git -C "$repo" rev-parse --verify 'FETCH_HEAD^{commit}')

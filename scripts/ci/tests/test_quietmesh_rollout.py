@@ -37,7 +37,7 @@ class StageReleaseTests(unittest.TestCase):
         self.sha = self.run_git("rev-parse", "HEAD").strip()
         self.fake("git", '''#!/bin/bash
 case "$3" in
-    remote) echo git@github:ctalaveraw/mcp-control-plane-infra.git; exit 0;;
+    remote) echo "${FIXTURE_REMOTE:-git@github:ctalaveraw/mcp-control-plane-infra.git}"; exit 0;;
     fetch) exec "$REAL_GIT" -C "$2" fetch --no-tags . HEAD;;
 esac
 exec "$REAL_GIT" "$@"
@@ -48,6 +48,10 @@ if [[ ${FAIL_COPY:-no} == yes ]]; then exit 2; fi
 cp -- "$3" "$COPY"
 ''')
         self.fake("ssh", '''#!/bin/bash
+if [[ $1 == -G ]]; then
+    printf 'hostname %s\n' "${FIXTURE_HOSTNAME:-github.com}"
+    exit 0
+fi
 printf 'ssh %s\n' "$*" >> "$TRACE"
 exit "${FAIL_SSH:-0}"
 ''')
@@ -118,4 +122,29 @@ exit "${FAIL_SSH:-0}"
         result = self.invoke("--rollout", str(self.repo), unmerged, tty=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not on fetched main", result.stdout)
+        self.assertFalse((self.root / "trace").exists())
+
+    def test_rollout_accepts_configured_github_aliases(self):
+        for url in (
+            "git@github-tooling:ctalaveraw/mcp-control-plane-infra",
+            "ssh://git@github-personal:443/ctalaveraw/mcp-control-plane-infra.git",
+            "https://github.com/ctalaveraw/mcp-control-plane-infra.git",
+        ):
+            with self.subTest(url=url):
+                self.env["FIXTURE_REMOTE"] = url
+                result = self.invoke("--rollout", str(self.repo), tty=True)
+                self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_rollout_rejects_wrong_repository(self):
+        self.env["FIXTURE_REMOTE"] = "git@github:ctalaveraw/wrong-repo.git"
+        result = self.invoke("--rollout", str(self.repo), tty=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "trace").exists())
+
+    def test_rollout_rejects_non_github_alias(self):
+        self.env["FIXTURE_REMOTE"] = "git@github-tooling:ctalaveraw/mcp-control-plane-infra.git"
+        self.env["FIXTURE_HOSTNAME"] = "example.invalid"
+        result = self.invoke("--rollout", str(self.repo), tty=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not resolve to GitHub", result.stdout)
         self.assertFalse((self.root / "trace").exists())
