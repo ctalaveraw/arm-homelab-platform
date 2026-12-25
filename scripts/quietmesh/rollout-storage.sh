@@ -25,7 +25,9 @@ PY
 ansible-playbook -K ansible/playbooks/quietmesh-build.yml -e "@$work/deploy.json"
 release=/srv/apps/quietmesh-mcp/releases/$revision
 for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-host-observer-lvm; do
-    sudo cat "$release/$item" >"$work/${item##*/}"
+    # Redirection intentionally runs as runner into its private staging directory.
+    # shellcheck disable=SC2024
+    sudo -u quietmesh-mcp cat "$release/$item" >"$work/${item##*/}"
 done
 (cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm > SHA256SUMS)
 source_digest=$(sha256sum "$work/host_observe.py" | cut -d' ' -f1)
