@@ -30,7 +30,15 @@ for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-hos
     # shellcheck disable=SC2024
     sudo -u quietmesh-mcp cat "$release/$item" >"$work/${item##*/}"
 done
-(cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm configure-pbs-audit > SHA256SUMS)
+operator_files=()
+if sudo test -f "$release/ops/recovery_operator.py"; then
+    for item in recovery_operator.py recovery_engine.py; do
+        # shellcheck disable=SC2024
+        sudo -u quietmesh-mcp cat "$release/ops/$item" >"$work/$item"
+        operator_files+=("$item")
+    done
+fi
+(cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm configure-pbs-audit "${operator_files[@]}" > SHA256SUMS)
 source_digest=$(sha256sum "$work/host_observe.py" | cut -d' ' -f1)
 # Preserve the previous controller unit/helper for activation rollback.
 rollback=$(sudo mktemp -d /root/quietmesh-rollout.XXXXXXXX)
@@ -65,11 +73,17 @@ for role in pve pbs; do
     # Fixed, validated revision expands locally into the remote path.
     # shellcheck disable=SC2029
     ssh "${ssh_options[@]}" "root@$host" "umask 077; mkdir -p '$remote'; test ! -L '$remote'"
-    scp "${ssh_options[@]}" "$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/configure-pbs-audit" "$work/SHA256SUMS" "root@$host:$remote/"
+    transfer=("$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/configure-pbs-audit" "$work/SHA256SUMS")
+    for item in "${operator_files[@]}"; do transfer+=("$work/$item"); done
+    scp "${ssh_options[@]}" "${transfer[@]}" "root@$host:$remote/"
+    stage_operator=
+    if (( ${#operator_files[@]} )); then
+        stage_operator=" && test ! -L ops && install -d -m 0700 ops && install -m 0600 host_observe.py recovery_operator.py recovery_engine.py ops/ && cmp recovery_operator.py ops/recovery_operator.py && cmp recovery_engine.py ops/recovery_engine.py && cmp host_observe.py ops/host_observe.py && python3 -B -m ops.recovery_operator --help >/dev/null && echo 'PASS operator runner staged (not executed)'"
+    fi
     if [[ $role == pbs ]]; then
         ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash configure-pbs-audit --provision-vault-audit"
     fi
-    ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash upgrade-host-observer '$role' '$expected' '$remote/host_observe.py' '$source_digest'"
+    ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash upgrade-host-observer '$role' '$expected' '$remote/host_observe.py' '$source_digest'$stage_operator"
     if [[ $role == pbs ]]; then
         ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && bash enable-host-observer-lvm '$expected' pbs"
     fi
