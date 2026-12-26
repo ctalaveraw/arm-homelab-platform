@@ -139,3 +139,29 @@ durable intent/result before retrying. No automatic boot-time execution.
 A cleanup hold may retain the restore credential on PBS in a root-only /run
 directory until reconciliation; never delete it while qualification could be
 active. Capture, hot pool, release and new storage backend support are excluded.
+
+### Wave 9A controller summary
+
+After pulling the reviewed platform revision, run from /srv/platform as runner:
+
+    python3 scripts/quietmesh/recovery-wave.py summary RUN_ID
+
+It reads the bounded private approval and event journal, checks the exact
+17 work IDs, completion marker, and service state. It reports only aggregate
+dispositions and controller-recorded cleanup, not private tokens or payload.
+A partial journal, missing marker, unknown unit state, or cleanup hold is not
+success. This also works with an existing Wave 8 run; no redeploy or replay
+is required for the controller summary. It does not verify live native
+credential absence or independently authorize capture.
+
+Gateway-only release: from the development checkout use
+`bash scripts/quietmesh/stage-release.sh --gateway-only MCP_REPO` after merge.
+It checks the fetched canonical main, builds and seals as before, compares all
+staged native artifacts byte-for-byte against the active release (fail closed
+on missing or changed file), activates the gateway and runs the local MCP
+acceptance. It skips root SSH, host collector upgrade and PBS account changes.
+Only use for a reviewed backward-compatible gateway-only release; a native
+artifact change requires the full rollout. This does not stage the new release
+path on native hosts, so do not launch a new operator wave against it until
+native runner staging has been explicitly completed. Existing workers retain
+their original release path.

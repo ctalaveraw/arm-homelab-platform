@@ -8,7 +8,11 @@ revision=$1 archive=$2 digest=$3 uv=$4 evidence=$5
 [[ $(hostname -s) == home-phy-srv-deb-gitops-controller-01 && $(id -un) == runner ]] || die "Run as controller runner"
 [[ -t 0 && -t 1 ]] || die "Run in foreground terminal, not heredoc"
 [[ $revision =~ ^[a-f0-9]{40}$ && $digest =~ ^[a-f0-9]{64}$ && $evidence =~ ^[A-Za-z0-9._-]+\.json$ ]] || die "Invalid rollout inputs"
-[[ ${QUIETMESH_PROVISION_PBS_AUDIT:-no} == yes ]] || die "Set QUIETMESH_PROVISION_PBS_AUDIT=yes to approve the dedicated vault-01 audit identity"
+gateway_only=${QUIETMESH_GATEWAY_ONLY:-no}
+[[ $gateway_only == yes || $gateway_only == no ]] || die "Invalid gateway-only mode"
+if [[ $gateway_only == no ]]; then
+    [[ ${QUIETMESH_PROVISION_PBS_AUDIT:-no} == yes ]] || die "Set QUIETMESH_PROVISION_PBS_AUDIT=yes to approve the dedicated vault-01 audit identity"
+fi
 cd /srv/platform
 [[ -z $(git status --porcelain) ]] || die "Platform checkout modified"
 sudo -v
@@ -25,6 +29,15 @@ print(json.dumps(dict(quietmesh_release_sha=sha,quietmesh_archive=archive,
 PY
 ansible-playbook -K ansible/playbooks/quietmesh-build.yml -e "@$work/deploy.json"
 release=/srv/apps/quietmesh-mcp/releases/$revision
+if [[ $gateway_only == yes ]]; then
+    previous=$(sudo cat /run/quietmesh-mcp/release)
+    [[ $previous =~ ^/srv/apps/quietmesh-mcp/releases/[a-f0-9]{40}$ ]] || die "Invalid active release"
+    # Only skip native deployment if every staged native artifact is identical.
+    for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-host-observer-lvm scripts/configure-pbs-audit ops/recovery_operator.py ops/recovery_engine.py ops/recovery_wave.py config/recovery-compare02.json; do
+        sudo cmp -s "$previous/$item" "$release/$item" || die "Native artifact changed or missing: $item; full rollout required"
+    done
+    echo "PASS native artifacts identical; gateway-only activation"
+fi
 for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-host-observer-lvm scripts/configure-pbs-audit; do
     # Redirection intentionally runs as runner into its private staging directory.
     # shellcheck disable=SC2024
@@ -61,6 +74,7 @@ if ! ansible-playbook -K ansible/playbooks/quietmesh-deploy.yml -e "@$work/deplo
     die "Activation failed; previous controller service restored"
 fi
 sudo systemctl is-active --quiet quietmesh-mcp.service || die "Tunnel inactive"
+if [[ $gateway_only == no ]]; then
 # Root SSH is the operator's existing access, not the MCP observation key.
 # Use the already-pinned observer public host keys; never use its private key.
 for role in pve pbs; do
@@ -99,6 +113,9 @@ for role in pve pbs; do
         ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && bash enable-host-observer-lvm '$expected' pbs"
     fi
 done
+else
+    echo "PASS native rollout skipped; no root SSH or PBS authorization changes"
+fi
 echo "=== LOCAL LIVE MCP ACCEPTANCE ==="
 sudo -u quietmesh-mcp -- /bin/bash -c 'cd "$1" && exec .venv/bin/python -B -m ops.observer_probe --extended /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations' _ "$release"
 sudo systemctl show quietmesh-mcp.service -p MainPID -p NRestarts -p ActiveState -p UnitFileState
