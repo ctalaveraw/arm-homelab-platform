@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ import notification_source as sources
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
+SHADOW = BASE / "feed/terminal-journal-shadow.json"
 STATE = BASE / "sender/state.json"
 EVENTS = BASE / "sender/events-v2.sqlite3"
 PHASES = (
@@ -161,7 +163,7 @@ async def query():
         return result.structuredContent
 
 
-async def query_terminal_journal():
+async def query_terminal_journal(previous=None):
     """Explicit diagnostic only; no sample, queue or cursor writes."""
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -182,7 +184,121 @@ async def query_terminal_journal():
                 raise journal_audit.AuditHold("terminal journal view unavailable")
             return result.structuredContent
 
-        return await journal_audit.audit_pages(fetch)
+        return await journal_audit.audit_pages(fetch, previous)
+
+
+def shadow_file_guard(fd):
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or info.st_size > 4096):
+        raise journal_audit.AuditHold("unsafe shadow checkpoint metadata")
+
+
+def read_shadow_checkpoint(path):
+    def unique(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                raise journal_audit.AuditHold("duplicate checkpoint field")
+            value[key] = item
+        return value
+
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        shadow_file_guard(handle.fileno())
+        raw = handle.read(4097)
+    if len(raw) > 4096:
+        raise journal_audit.AuditHold("oversized shadow checkpoint")
+    return journal_audit.validate_checkpoint(json.loads(raw, object_pairs_hook=unique))
+
+
+def checkpoint_terminal_journal(path, initialize, query):
+    """POSIX controller adapter: one operator-run, non-delivery checkpoint lock.
+
+    No implicit initialization/reset. Retain prior baseline until the whole
+    audit passes, then atomically replace the small private checkpoint.
+    """
+    import fcntl
+
+    lock_path = path.with_suffix(".lock")
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(lock_path, flags, 0o600), "r+b") as lock:
+        shadow_file_guard(lock.fileno())
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise journal_audit.AuditHold("shadow checkpoint busy") from exc
+        try:
+            previous = read_shadow_checkpoint(path)
+        except FileNotFoundError:
+            previous = None
+        if initialize != (previous is None):
+            raise journal_audit.AuditHold("shadow baseline initialization mismatch")
+        report = asyncio.run(query(previous))
+        candidate = journal_audit.checkpoint_from_report(report)
+        if previous is not None:
+            verified = report.get("shadow_prefix_verified_rows")
+            if type(verified) is not int or verified != previous["rows_audited"]:
+                raise journal_audit.AuditHold("shadow prefix verification missing")
+        if previous != candidate:
+            write_json(path, candidate, 0o600)
+        return {
+            **report,
+            "shadow_checkpoint": "initialized" if previous is None else
+            "unchanged" if previous == candidate else "advanced",
+            "prior_rows_verified": previous["rows_audited"] if previous is not None else None,
+        }
+
+
+def shadow_self_test():
+    """Isolated persisted empty baseline, exact replay and stream replacement hold."""
+    flag_values = dict.fromkeys(journal_audit.FLAGS, False)
+    page = {
+        "ok": True, "canonical_ledger": "connected_snapshot", "schema": journal_audit.SCHEMA,
+        "stream": "a" * 32, "published_at": "2026-01-01T00:00:00Z", "age_seconds": 0,
+        "after_cursor": 0, "last_cursor": 0, "total": 0, "truncated": False,
+        "rows": [], "live": False, **flag_values,
+    }
+
+    async def query(previous):
+        state = journal_audit.JournalAudit(previous)
+        state.accept(page)
+        return state.report()
+
+    with tempfile.TemporaryDirectory(prefix="quietmesh-shadow-test-") as directory:
+        path = Path(directory) / "shadow.json"
+        first = checkpoint_terminal_journal(path, True, query)
+        before = path.read_bytes()
+        replay = checkpoint_terminal_journal(path, False, query)
+        if (first["shadow_checkpoint"] != "initialized" or replay["shadow_checkpoint"] != "unchanged"
+                or path.read_bytes() != before):
+            raise ValueError("shadow continuity fixture failed")
+        stamp = "2026-01-01T00:00:01Z"
+        row = {
+            "cursor": 1, "receipt_id": "1" * 64, "producer": "fixture", "operation": "audit",
+            "run_id": "synthetic", "work_id": None, "attempt": 1, "origin": "synthetic",
+            "event_at": stamp, "observed_at": stamp, "outcome": "uncertain",
+            "verification": "unknown", "credential_cleanup": "unknown", "scratch_cleanup": "unknown",
+            "evidence_count": 1, "dependency_count": 0, **flag_values,
+        }
+        page.update(published_at=stamp, total=1, last_cursor=1, rows=[row])
+        appended = checkpoint_terminal_journal(path, False, query)
+        if appended["shadow_checkpoint"] != "advanced" or appended["rows_audited"] != 1:
+            raise ValueError("shadow append fixture failed")
+        before = path.read_bytes()
+        for key, changed in (("scratch_cleanup", "pass"), ("stream", "b" * 32)):
+            target = row if key == "scratch_cleanup" else page
+            original = target[key]
+            target[key] = changed
+            try:
+                checkpoint_terminal_journal(path, False, query)
+            except journal_audit.AuditHold:
+                if path.read_bytes() != before:
+                    raise ValueError("shadow continuity fixture failed") from None
+            else:
+                raise ValueError("shadow replacement was not held")
+            target[key] = original
+    print("PASS isolated shadow continuity checkpoint; append, exact replay and replacement hold; no production writes")
 
 
 def now():
@@ -776,6 +892,13 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
             sample()
+        elif sys.argv[1:] == ["journal-shadow-self-test"]:
+            shadow_self_test()
+        elif sys.argv[1:] in (["journal-shadow-init"], ["journal-shadow-check"]):
+            require_state_mount()
+            print(json.dumps(checkpoint_terminal_journal(
+                SHADOW, sys.argv[1] == "journal-shadow-init", query_terminal_journal
+            ), indent=2))
         elif sys.argv[1:] == ["journal-self-test"]:
             journal_audit.self_test()
         elif sys.argv[1:] == ["journal-audit"]:
@@ -829,6 +952,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

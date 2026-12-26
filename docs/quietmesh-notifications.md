@@ -533,3 +533,56 @@ cursor, outbox or journal state. No periodic audit timer is installed.
 If the live view isn't available yet, the offline acceptance is sufficient
 for this increment; retry the live audit only after the parent is ready.
 There is no historical import, activation, provider send or phone check.
+
+### Optional durable shadow continuity
+
+The stateless audit above does not detect changes to a previously audited
+prefix across separate invocations. A separate, opt-in controller checkpoint
+now stores only the stream identity, publication timestamp, audited row
+count and ordered projection fingerprint in the sampler-private
+`feed/terminal-journal-shadow.json` (0600). It is not an event ledger or a
+production delivery cursor. The normal timer never reads or updates it.
+
+The pure shadow auditor re-reads the bounded publication from offset zero,
+verifies the previously audited prefix exactly (including when it ends
+mid-page), then checks the entire new publication before proposing an
+advance. Stream replacement, fewer rows, regressed publication time,
+append at the same publication timestamp, old-row mutation, inconsistent
+pages and corrupted state all hold. The checkpoint is atomically replaced
+only after successful full validation; exact replay is a no-op. An
+exclusive nonblocking controller-local lock serializes explicit
+checkpoint operations. A failed precommit or partial traversal cannot
+advance it. If a crash happens after the atomic replacement but before
+the reply, inspect/check the retained checkpoint; never reset it blindly.
+
+Initialize the shadow baseline **explicitly** once, after the connected
+journal and its stream identity are reviewed:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --init-shadow
+
+Later (including after reboot), compare and advance the observed prefix:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --check-shadow
+
+Initialization refuses an existing checkpoint; checking refuses a missing
+checkpoint. There is no reset or automatic rebind command. Store the
+checkpoint with the controller state backup; a missing or damaged
+baseline or changed journal incarnation requires operator reconciliation
+and separately reviewed re-enrollment. Do not remove it to make a check
+pass. The initial baseline is a first observation, not retrospective
+proof of integrity; subsequent comparison protects only the projection
+already observed, not omitted canonical evidence or provider receipt.
+This is local continuity evidence, not a signature or authentication
+mechanism for a hostile publisher or modified controller state.
+
+Deploy and run the offline fixture at any time:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-shadow
+
+It creates temporary state only, checks append, exact replay and unexpected
+row/stream replacement holds, and needs no gateway connection or phone receipt. Both live
+shadow commands use the existing quietmesh-mcp identity and sealed
+release, with no provider credentials or native host queries. Only the
+explicit checkpoint and its local lock are written; the status feed,
+terminal journal, durable notification outbox and source cursor are
+unchanged. The existing `--audit-journal` stays entirely read-only.

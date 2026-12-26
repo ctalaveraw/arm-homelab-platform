@@ -12,6 +12,7 @@ import re
 from collections import Counter
 
 SCHEMA = "quietmesh.terminal-snapshot.v1"
+CHECKPOINT_SCHEMA = "quietmesh.notification.shadow-checkpoint.v1"
 PAGE_SIZE = 10
 MAX_ROWS = 512
 MAX_PAGE_BYTES = 128 * 1024
@@ -86,10 +87,35 @@ def validate_row(row, expected, published):
     require(all(row[key] is False for key in FLAGS))
 
 
+def validate_checkpoint(value):
+    """A shadow observation baseline, never a production source cursor."""
+    require(isinstance(value, dict) and set(value) == {
+        "schema", "stream", "published_at", "rows_audited", "projection_sha256",
+    })
+    require(value["schema"] == CHECKPOINT_SCHEMA)
+    require(matches(value["stream"], r"[a-f0-9]{32}"))
+    utc(value["published_at"])
+    require(integer(value["rows_audited"], 0, MAX_ROWS))
+    require(matches(value["projection_sha256"], r"[a-f0-9]{64}"))
+    return dict(value)
+
+
+def checkpoint_from_report(report):
+    require(report["state"] == "connected_read_only")
+    require(report["delivery_eligible"] is False and report["production_cursor_advanced"] is False)
+    require(type(report["events_enqueued"]) is int and report["events_enqueued"] == 0)
+    return validate_checkpoint({
+        "schema": CHECKPOINT_SCHEMA,
+        **{key: report[key] for key in ("stream", "published_at", "rows_audited", "projection_sha256")},
+    })
+
+
 class JournalAudit:
     """One immutable publication per bounded traversal; no retained source cursor."""
 
-    def __init__(self):
+    def __init__(self, previous=None):
+        self.previous = validate_checkpoint(previous) if previous is not None else None
+        self.prefix_verified = False
         self.anchor = None
         self.after = 0
         self.pages = 0
@@ -132,9 +158,32 @@ class JournalAudit:
             require(identity not in self.identities and identity not in identities)
             ids.add(rid)
             identities.add(identity)
+        # Compare the historical prefix, not just the new whole-report digest.
+        # Work on a copy so a rejected page does not advance the audit.
+        fingerprint = self.fingerprint.copy()
+        prefix_verified = self.prefix_verified
         if self.anchor is None:
-            self.anchor = anchor
-            self.fingerprint.update(page["stream"].encode("ascii") + b"\0")
+            fingerprint.update(page["stream"].encode("ascii") + b"\0")
+            if self.previous is not None:
+                previous = self.previous
+                require(page["stream"] == previous["stream"])
+                require(page["total"] >= previous["rows_audited"])
+                require(published >= utc(previous["published_at"]))
+                if page["total"] > previous["rows_audited"]:
+                    require(published > utc(previous["published_at"]))
+        if self.previous is not None and self.after == self.previous["rows_audited"]:
+            require(fingerprint.hexdigest() == self.previous["projection_sha256"])
+            prefix_verified = True
+        for index, row in enumerate(rows, self.after + 1):
+            fingerprint.update(canonical(row) + b"\n")
+            if self.previous is not None and index == self.previous["rows_audited"]:
+                require(fingerprint.hexdigest() == self.previous["projection_sha256"])
+                prefix_verified = True
+        if end == page["total"] and self.previous is not None:
+            require(prefix_verified)
+        self.anchor = anchor
+        self.fingerprint = fingerprint
+        self.prefix_verified = prefix_verified
         self.receipts.update(ids)
         self.identities.update(identities)
         for row in rows:
@@ -142,7 +191,6 @@ class JournalAudit:
             self.outcomes[row["outcome"]] += 1
             for key in CHECK_FIELDS:
                 self.unknown[key] += row[key] == "unknown"
-            self.fingerprint.update(canonical(row) + b"\n")
         self.pages += 1
         self.after = end
         self.age = max(self.age, page["age_seconds"])
@@ -151,7 +199,7 @@ class JournalAudit:
     def report(self):
         require(self.complete and self.anchor is not None)
         stream, published, total = self.anchor
-        return {
+        result = {
             "state": "connected_read_only",
             "stream": stream,
             "published_at": published,
@@ -166,11 +214,14 @@ class JournalAudit:
             "production_cursor_advanced": False,
             "events_enqueued": 0,
         }
+        if self.previous is not None:
+            result["shadow_prefix_verified_rows"] = self.previous["rows_audited"]
+        return result
 
 
-async def audit_pages(fetch):
+async def audit_pages(fetch, previous=None):
     """Fetch only successive fixed-size pages; abort on first inconsistent page."""
-    audit = JournalAudit()
+    audit = JournalAudit(previous)
     while not audit.complete:
         audit.accept(await fetch(audit.after))
     return audit.report()

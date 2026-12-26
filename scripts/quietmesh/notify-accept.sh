@@ -3,8 +3,8 @@
 set -euo pipefail
 
 mode=${1:---read-only}
-if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal ) ]]; then
-    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal]" >&2
+if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow]" >&2
     exit 2
 fi
 expected=home-phy-srv-deb-gitops-controller-01
@@ -50,8 +50,10 @@ elif [[ "$mode" == --test-policy ]]; then
     notify policy-self-test
 elif [[ "$mode" == --test-journal ]]; then
     notify journal-self-test
-elif [[ "$mode" == --audit-journal ]]; then
-    /usr/sbin/runuser -u quietmesh-mcp -- /usr/local/libexec/quietmesh-notify-sample --audit-journal
+elif [[ "$mode" == --test-shadow ]]; then
+    notify journal-shadow-self-test
+elif [[ "$mode" == --audit-journal || "$mode" == --init-shadow || "$mode" == --check-shadow ]]; then
+    /usr/sbin/runuser -u quietmesh-mcp -- /usr/local/libexec/quietmesh-notify-sample "$mode"
 fi
 if [[ "$mode" == --test-delivery || "$mode" == --test-receipt ]]; then
     echo "=== Refresh observation and queue explicitly synthetic event ==="
@@ -86,6 +88,10 @@ elif [[ "$mode" == --test-journal ]]; then
     echo "PASS controller inspection and isolated journal shadow audit; no delivery attempted."
 elif [[ "$mode" == --audit-journal ]]; then
     echo "PASS controller inspection and read-only terminal journal audit; no delivery attempted."
+elif [[ "$mode" == --test-shadow ]]; then
+    echo "PASS controller inspection and isolated continuity checkpoint test; no delivery attempted."
+elif [[ "$mode" == --init-shadow || "$mode" == --check-shadow ]]; then
+    echo "PASS controller inspection and shadow continuity checkpoint; no delivery attempted."
 else
     echo "PASS controller inspection; phone receipt and observer freshness require review."
 fi
