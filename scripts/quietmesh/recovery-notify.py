@@ -1,0 +1,274 @@
+"""Bounded recovery status projection and independent Gotify delivery."""
+
+import asyncio
+import datetime as dt
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BASE = Path("/srv/storage/state/services/quietmesh-notify")
+SAMPLE = BASE / "feed/status.json"
+STATE = BASE / "sender/state.json"
+PHASES = (
+    "census_required", "historical_byte_match", "archive_qualification_required",
+    "capture_admission_required", "admission_observed_recheck_required",
+)
+MAX_AGE = 300
+
+
+def timestamp(value):
+    parsed = dt.datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("missing timezone")
+    return parsed.timestamp()
+
+
+def count(value):
+    if type(value) is not int or not 0 <= value <= 100000:
+        raise ValueError("invalid count")
+    return value
+
+
+def projection(raw, now):
+    if (
+        raw.get("ok") is not True
+        or raw.get("inventory_complete") is not True
+        or raw.get("release_authorized") is not False
+        or raw.get("vm_recoverability_proven") is not False
+        or raw.get("atomic_cross_host_sample") is not False
+        or raw.get("live") is not False
+        or not re.fullmatch(r"[a-f0-9]{64}", raw["plan_id"])
+    ):
+        raise ValueError("incomplete status")
+    times = [raw["pve_observed_at"], raw["pbs_observed_at"]]
+    if any(not -5 <= now - timestamp(t) <= MAX_AGE for t in times):
+        raise ValueError("stale observation")
+    phases = raw["phases"]
+    if not isinstance(phases, dict) or set(phases) - set(PHASES):
+        raise ValueError("unknown phase")
+    phases = {key: count(phases.get(key, 0)) for key in PHASES}
+    if sum(phases.values()) != count(raw["total_queue"]):
+        raise ValueError("incomplete phase counts")
+    jobs = raw["native_jobs"]
+    holds = {}
+    for target in ("pve", "pbs"):
+        job = jobs[target]
+        if job["state"] not in ("observed", "not_observed", "partial", "unsupported"):
+            raise ValueError("unknown job state")
+        holds[target] = {
+            "state": job["state"],
+            "hold": count(job.get("counts", {}).get("hold", 0)),
+            "accepted": count(job.get("counts", {}).get("accepted", 0)),
+        }
+    admission = raw["admission_preview"]
+    if (type(admission["all_fit"]) is not bool
+            or admission["execution_authorized"] is not False):
+        raise ValueError("invalid admission preview")
+    return {
+        "schema": 1, "state": "observed", "sampled_at": now,
+        "plan_id": raw["plan_id"], "pve_observed_at": times[0],
+        "pbs_observed_at": times[1], "phases": phases, "jobs": holds,
+        "admission_all_fit": admission["all_fit"],
+        "release_authorized": False,
+    }
+
+
+def write_json(path, data, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(json.dumps(data, sort_keys=True).encode() + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            fd = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def read_json(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        data = handle.read(16385)
+    if len(data) > 16384:
+        raise ValueError("oversized status")
+    return json.loads(data)
+
+
+async def query():
+    # Imported only by the producer, using the pinned MCP release interpreter.
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    params = StdioServerParameters(
+        command="/usr/local/sbin/quietmesh-unified-stdio", args=[]
+    )
+    async with (
+        asyncio.timeout(90),
+        stdio_client(params, errlog=sys.stderr) as streams,
+        ClientSession(*streams) as session,
+    ):
+        await session.initialize()
+        result = await session.call_tool("recovery_workplan", {"view": "status"})
+        if result.isError:
+            raise ValueError("status tool error")
+        return result.structuredContent
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).timestamp()
+
+
+def sample():
+    try:
+        data = projection(asyncio.run(query()), now())
+    except Exception:
+        # No raw exception, host payload, credential, or path goes to the feed.
+        data = {"schema": 1, "state": "unavailable", "sampled_at": now(),
+                "release_authorized": False}
+    write_json(SAMPLE, data, 0o640)
+    print("Recovery notification sample:", data["state"])
+
+
+def effective(data, current):
+    if (
+        data.get("schema") != 1 or data.get("release_authorized") is not False
+        or not -5 <= current - data["sampled_at"] <= MAX_AGE
+        or data.get("state") != "observed"
+    ):
+        return {"state": "unavailable"}
+    if any(not -5 <= current - timestamp(data[key]) <= MAX_AGE
+           for key in ("pve_observed_at", "pbs_observed_at")):
+        return {"state": "unavailable"}
+    if not re.fullmatch(r"[a-f0-9]{64}", data["plan_id"]):
+        raise ValueError("invalid plan")
+    phases = data["phases"]
+    if set(phases) != set(PHASES):
+        raise ValueError("invalid phases")
+    phases = {key: count(phases[key]) for key in PHASES}
+    jobs = {}
+    for target in ("pve", "pbs"):
+        job = data["jobs"][target]
+        if job["state"] not in ("observed", "not_observed", "partial", "unsupported"):
+            raise ValueError("invalid job state")
+        jobs[target] = {"state": job["state"], "hold": count(job["hold"]),
+                        "accepted": count(job["accepted"])}
+    if type(data["admission_all_fit"]) is not bool:
+        raise ValueError("invalid admission preview")
+    return {"state": "observed", "plan_id": data["plan_id"],
+            "phases": phases, "jobs": jobs,
+            "admission_all_fit": data["admission_all_fit"]}
+
+
+def message(value, data):
+    if value["state"] != "observed":
+        return "Recovery status unavailable or stale. Check observer/tunnel health; no action authorized."
+    phases = ", ".join(f"{key}={value['phases'][key]}" for key in PHASES)
+    jobs = ", ".join(f"{key}={job['state']}/accepted:{job['accepted']}/hold:{job['hold']}"
+                     for key, job in value["jobs"].items())
+    return (
+        f"Plan {value['plan_id'][:12]}: {phases}. Native receipt views: {jobs}. "
+        f"All admission previews fit: {value['admission_all_fit']}. "
+        f"PVE {data['pve_observed_at']}; PBS {data['pbs_observed_at']}. "
+        "Non-atomic observations; not job completion, capture approval, or release authority."
+    )
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def endpoint(origin):
+    url = urllib.parse.urlsplit(origin)
+    if (url.username or url.password or url.query or url.fragment
+            or url.path not in ("", "/") or not url.hostname):
+        raise ValueError("invalid Gotify origin")
+    if url.scheme == "http":
+        # Existing Gotify is bound to the controller LAN address. Permit HTTP
+        # only to a numeric IPv4 address that the kernel routes locally.
+        ip = ipaddress.IPv4Address(url.hostname)
+        if url.port != 8080:
+            raise ValueError("unexpected local Gotify port")
+        route = subprocess.run(
+            ["/usr/sbin/ip", "-j", "route", "get", str(ip)],
+            capture_output=True, check=True, timeout=5,
+        )
+        if json.loads(route.stdout)[0].get("type") != "local":
+            raise ValueError("Gotify HTTP must stay on this host")
+    elif url.scheme != "https":
+        raise ValueError("Gotify requires HTTPS or local HTTP")
+    return origin.rstrip("/") + "/message"
+
+
+def deliver(origin, token, body):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,256}", token):
+        raise ValueError("invalid Gotify application token")
+    request = urllib.request.Request(
+        endpoint(origin),
+        data=json.dumps({"title": "QuietMesh recovery", "message": body,
+                         "priority": 5}).encode(),
+        headers={"Content-Type": "application/json", "X-Gotify-Key": token},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=10) as response:
+        if response.status != 200:
+            raise ValueError("Gotify delivery rejected")
+
+
+def reconcile(state_path, sample_path, current, send):
+    try:
+        state = read_json(state_path)
+    except FileNotFoundError:
+        state = {"last": None, "pending": None}
+    if state["pending"] is not None:
+        send(state["pending"]["message"])
+        state = {"last": state["pending"]["value"], "pending": None}
+        write_json(state_path, state, 0o600)
+    try:
+        data = read_json(sample_path)
+        value = effective(data, current)
+    except (OSError, ValueError, TypeError, KeyError):
+        data, value = {}, {"state": "unavailable"}
+    if value == state["last"]:
+        return False
+    body = message(value, data)
+    state["pending"] = {"value": value, "message": body}
+    write_json(state_path, state, 0o600)
+    send(body)
+    write_json(state_path, {"last": value, "pending": None}, 0o600)
+    return True
+
+
+def sender():
+    creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    origin = (creds / "origin").read_text().strip()
+    token = (creds / "token").read_text().strip()
+    changed = reconcile(STATE, SAMPLE, now(), lambda body: deliver(origin, token, body))
+    print("Recovery notification:", "delivered" if changed else "unchanged")
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["sample"]:
+            sample()
+        elif sys.argv[1:] == ["send"]:
+            sender()
+        else:
+            raise ValueError("invalid mode")
+    except Exception:
+        print("HOLD: recovery notification operation failed; inspect service health",
+              file=sys.stderr)
+        sys.exit(1)

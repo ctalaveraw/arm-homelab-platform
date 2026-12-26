@@ -1,0 +1,136 @@
+---
+- name: Install optional QuietMesh recovery notifications
+  hosts: management
+  gather_facts: false
+  become: true
+  vars:
+    notify_root: /srv/storage/state/services/quietmesh-notify
+    notify_units:
+      - quietmesh-notify-sample.service
+      - quietmesh-notify-send.service
+      - quietmesh-notify-sample.timer
+      - quietmesh-notify-send.timer
+  tasks:
+    - name: Require local controller
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'r5c'
+          - ansible_connection == 'local'
+
+    - name: Trigger state automount
+      ansible.builtin.command: /usr/bin/stat /srv/storage/state/services
+      changed_when: false
+
+    - name: Verify SD state mount
+      ansible.builtin.command:
+        argv: [/usr/bin/findmnt, -kn, -M, /srv/storage/state, -t, ext4, -o, LABEL]
+      register: notify_mount
+      changed_when: false
+      failed_when: notify_mount.rc != 0 or notify_mount.stdout != 'storage_sdcard'
+
+    - name: Reject redirected notification state
+      ansible.builtin.command:
+        argv: [/usr/bin/realpath, -m, "{{ item }}"]
+      loop:
+        - "{{ notify_root }}"
+        - "{{ notify_root }}/feed"
+        - "{{ notify_root }}/sender"
+        - "{{ notify_root }}/credentials"
+      register: notify_paths
+      changed_when: false
+      failed_when: notify_paths.rc != 0 or notify_paths.stdout != item
+
+    - name: Create isolated notification identity
+      ansible.builtin.group:
+        name: quietmesh-notify
+        system: true
+
+    - name: Create non-login sender
+      ansible.builtin.user:
+        name: quietmesh-notify
+        group: quietmesh-notify
+        groups: []
+        append: false
+        system: true
+        shell: /usr/sbin/nologin
+        home: /nonexistent
+        create_home: false
+        password_lock: true
+
+    - name: Prepare isolated state directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+        state: directory
+      loop:
+        - {path: "{{ notify_root }}", owner: root, group: quietmesh-notify, mode: '0750'}
+        - {path: "{{ notify_root }}/feed", owner: quietmesh-mcp, group: quietmesh-notify, mode: '2750'}
+        - {path: "{{ notify_root }}/sender", owner: quietmesh-notify, group: quietmesh-notify, mode: '0700'}
+        - {path: "{{ notify_root }}/credentials", owner: root, group: root, mode: '0700'}
+
+    - name: Ensure local libexec directory exists
+      ansible.builtin.file:
+        path: /usr/local/libexec
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Install sealed notification programs
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/quietmesh/{{ item.src }}"
+        dest: "/usr/local/libexec/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - {src: recovery-notify.py, dest: quietmesh-recovery-notify.py, mode: '0644'}
+        - {src: notify-sample.sh, dest: quietmesh-notify-sample, mode: '0755'}
+
+    - name: Install notification unit files
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: "{{ notify_units }}"
+
+    - name: Reload unit definitions without restarting the tunnel
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Check credentials before explicit activation
+      ansible.builtin.stat:
+        path: "{{ notify_root }}/credentials/{{ item }}"
+        follow: false
+      loop: [origin, token]
+      register: notify_credentials
+      when: quietmesh_notify_activate | default(false) | bool
+
+    - name: Require protected credentials
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.isreg
+          - not item.stat.islnk
+          - item.stat.uid == 0
+          - item.stat.gid == 0
+          - item.stat.mode == '0600'
+          - item.stat.nlink == 1
+          - item.stat.size > 0
+      loop: "{{ notify_credentials.results | default([]) }}"
+      when: quietmesh_notify_activate | default(false) | bool
+      no_log: true
+
+    - name: Enable independent timers only with explicit activation
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - quietmesh-notify-sample.timer
+        - quietmesh-notify-send.timer
+      when: quietmesh_notify_activate | default(false) | bool

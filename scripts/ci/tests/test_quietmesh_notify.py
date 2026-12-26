@@ -1,0 +1,93 @@
+"""No live host or Gotify access; test the notification contract."""
+
+import copy
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[2] / "quietmesh" / "recovery-notify.py"
+SPEC = importlib.util.spec_from_file_location("notify", SCRIPT)
+notify = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(notify)
+NOW = 1798271000
+STAMP = "2026-12-26T07:43:00+00:00"
+
+
+def raw():
+    stamp = notify.dt.datetime.fromtimestamp(NOW - 30, notify.dt.timezone.utc).isoformat()
+    return {
+        "ok": True, "inventory_complete": True, "release_authorized": False,
+        "vm_recoverability_proven": False, "atomic_cross_host_sample": False,
+        "live": False, "plan_id": "a" * 64, "pve_observed_at": stamp,
+        "pbs_observed_at": stamp, "total_queue": 54,
+        "phases": {"census_required": 22, "historical_byte_match": 4,
+                   "admission_observed_recheck_required": 28},
+        "native_jobs": {"pve": {"state": "observed", "counts": {"accepted": 17}},
+                        "pbs": {"state": "observed", "counts": {"accepted": 43}}},
+        "admission_preview": {"all_fit": False, "execution_authorized": False},
+        "private": "DO_NOT_EXPORT",
+    }
+
+
+class NotifyTests(unittest.TestCase):
+    def test_projection_is_compact_and_does_not_authorize(self):
+        value = notify.projection(raw(), NOW)
+        self.assertEqual(value["phases"]["census_required"], 22)
+        self.assertFalse(value["release_authorized"])
+        self.assertNotIn("DO_NOT_EXPORT", json.dumps(value))
+        self.assertEqual(notify.effective(value, NOW + 301), {"state": "unavailable"})
+
+    def test_reject_incomplete_invalid_and_stale(self):
+        for key, value in (("inventory_complete", False), ("release_authorized", True),
+                           ("total_queue", 53), ("phases", {"unknown": 54}),
+                           ("pve_observed_at", "2020-01-01T00:00:00Z")):
+            with self.subTest(key=key):
+                invalid = raw()
+                invalid[key] = value
+                with self.assertRaises(ValueError):
+                    notify.projection(invalid, NOW)
+
+    def test_dedupe_retry_and_transitions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample, state = root / "sample", root / "state"
+            data = notify.projection(raw(), NOW)
+            notify.write_json(sample, data, 0o640)
+            sent = []
+            with self.assertRaises(OSError):
+                notify.reconcile(state, sample, NOW, lambda _: (_ for _ in ()).throw(OSError()))
+            self.assertIsNotNone(notify.read_json(state)["pending"])
+            notify.reconcile(state, sample, NOW, sent.append)
+            self.assertEqual(len(sent), 1)
+            self.assertFalse(notify.reconcile(state, sample, NOW, sent.append))
+            next_data = copy.deepcopy(data)
+            next_data["phases"]["census_required"] = 0
+            next_data["phases"]["capture_admission_required"] = 22
+            notify.write_json(sample, next_data, 0o640)
+            self.assertTrue(notify.reconcile(state, sample, NOW, sent.append))
+            self.assertIn("census_required=0", sent[-1])
+            self.assertIn("not job completion", sent[-1])
+            self.assertTrue(notify.reconcile(state, sample, NOW + 301, sent.append))
+            self.assertIn("unavailable", sent[-1])
+            self.assertFalse(notify.reconcile(state, sample, NOW + 302, sent.append))
+
+    def test_endpoint_policy(self):
+        self.assertEqual(notify.endpoint("https://gotify.example"), "https://gotify.example/message")
+        for value in ("http://gotify.example:8080", "http://127.0.0.1:80",
+                      "https://user:secret@example", "https://example?token=secret"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                notify.endpoint(value)
+        with patch.object(notify.subprocess, "run") as run:
+            run.return_value.stdout = b'[{"type":"local"}]'
+            self.assertEqual(notify.endpoint("http://10.0.0.50:8080"),
+                             "http://10.0.0.50:8080/message")
+            run.return_value.stdout = b'[{"type":"unicast"}]'
+            with self.assertRaises(ValueError):
+                notify.endpoint("http://10.0.0.51:8080")
+
+
+if __name__ == "__main__":
+    unittest.main()

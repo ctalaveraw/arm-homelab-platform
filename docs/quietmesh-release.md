@@ -183,3 +183,7 @@ compact receipt and stores it in the private controller state directory.
 It does not launch a capture, enable a writer, change maintenance mode,
 reserve capacity or release sources. If a competing job or drift is detected,
 stop and reconcile; do not retry by weakening the guards.
+
+### Optional recovery notifications
+
+See [QuietMesh recovery notifications](quietmesh-notifications.md) for the independent controller-only Gotify service. No native rollout is required.
