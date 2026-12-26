@@ -165,3 +165,21 @@ artifact change requires the full rollout. This does not stage the new release
 path on native hosts, so do not launch a new operator wave against it until
 native runner staging has been explicitly completed. Existing workers retain
 their original release path.
+
+### Wave 9B — exact capture preflight (no capture)
+
+Deploy both merged revisions using the full rollout after other recovery jobs
+finish. The existing native rollout includes the updated recovery_wave.py.
+On R5C as runner, in a foreground terminal:
+
+```sh
+cd /srv/platform
+python3 scripts/quietmesh/recovery-wave.py capture-preflight
+```
+
+One PREFLIGHT prompt and pinned root SSH authentication per native host.
+The command checks the exact EFI canary and fresh native guards; it prints a
+compact receipt and stores it in the private controller state directory.
+It does not launch a capture, enable a writer, change maintenance mode,
+reserve capacity or release sources. If a competing job or drift is detected,
+stop and reconcile; do not retry by weakening the guards.

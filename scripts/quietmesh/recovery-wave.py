@@ -12,6 +12,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -262,15 +263,61 @@ def status_summary(path, unit_state):
     }
 
 
+def capture_preflight():
+    """Foreground preflight, never an upload or vault write."""
+    run(["sudo", "-v"])
+    release = release_path()
+    raw = run(["sudo", "-u", "quietmesh-mcp", "--", "/bin/bash", "-c", 'cd "$1" && exec .venv/bin/python -B -m ops.export_recovery_plan /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations', "_", str(release)], stdout=subprocess.PIPE).stdout
+    plan = json.loads(raw)
+    require(plan["ok"] and plan["release_authorized"] is False, "plan unavailable")
+    proposal = plan["capture_canary"]
+    require(proposal["state"] == "preflight_required", "capture proposal held: " + str(proposal.get("reasons")))
+    material = proposal["material"]
+    key = proposal["proposal_id"]
+    require(fingerprint(material) == key, "proposal identity")
+    rows = [r for r in plan["queue"] if r["work_id"] == material["work_id"]]
+    require(len(rows) == 1, "exact row")
+    print("CAPTURE02 preflight only —", material["volume"], "proposal", key)
+    print("No capture, write window, reservation, or release. Wait for other recovery jobs to finish.")
+    require(input("Type PREFLIGHT to check these two hosts: ") == "PREFLIGHT", "not approved")
+    with (BASE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix="preflight-", dir=BASE) as directory:
+            path = Path(directory)
+            command = "cd /root/quietmesh-rollout-" + release.name + " && " + shlex.join(["/usr/bin/python3", "-B", "-m", "ops.recovery_wave", "capture-preflight", key])
+            bundle = {"material": material, "row": rows[0]}
+            try:
+                connect(path)
+                pve = json.loads(remote(path, "pve", command, json.dumps(bundle).encode()))
+                require(pve["ok"] and pve["proposal_id"] == key and pve["host"] == "phy-home-srv-deb-proxmox-01" and pve["capture_authorized"] is False and pve["release_authorized"] is False, "PVE preflight failed")
+                bundle["source"] = pve.pop("source_receipt")
+                pbs = json.loads(remote(path, "pbs", command, json.dumps(bundle).encode()))
+                require(pbs["ok"] and pbs["proposal_id"] == key and pbs["host"] == "proxmox-backup-server-01" and pbs["capture_authorized"] is False and pbs["release_authorized"] is False, "PBS preflight failed")
+                del bundle["source"]
+                receipt = {"proposal_id": key, "release": release.name, "pve": pve, "pbs": pbs, "atomic_cross_host_sample": False, "reservation_state": "not_reserved", "capture_authorized": False, "release_authorized": False}
+                dest = BASE / ("preflight-" + key + "-" + secrets.token_hex(8) + ".json")
+                write(dest, json.dumps(receipt, sort_keys=True).encode())
+                print(json.dumps(receipt, sort_keys=True))
+                print("PASS native preflight; not a capture approval. Receipt:", dest)
+            finally:
+                for role, host in HOSTS.items():
+                    if (path / (role + ".known_hosts")).exists():
+                        subprocess.run([*ssh_base(path, role), "-O", "exit", "root@" + host], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main():
     os.umask(0o077)
     require(socket.gethostname() == "home-phy-srv-deb-gitops-controller-01" and pwd.getpwuid(os.getuid()).pw_name == "runner", "R5C runner required")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "resume", "status", "summary", "pause", "worker"))
+    parser.add_argument("action", choices=("run", "resume", "status", "summary", "pause", "worker", "capture-preflight"))
     parser.add_argument("run_id", nargs="?")
     args = parser.parse_args()
     BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
     require(BASE.resolve() == BASE and BASE.stat().st_uid == os.getuid() and not BASE.stat().st_mode & 0o077, "controller state path")
+    if args.action == "capture-preflight":
+        require(not args.run_id, "unexpected run id")
+        capture_preflight()
+        return
     if args.action == "run":
         require(not args.run_id, "unexpected run id")
         run(["sudo", "-v"])
