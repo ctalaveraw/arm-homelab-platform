@@ -5,6 +5,8 @@
   become: true
   vars:
     notify_root: /srv/storage/state/services/quietmesh-notify
+    notify_ancestors: [/srv/storage, /srv/storage/state/services]
+    notify_identities: [quietmesh-mcp, quietmesh-notify]
     notify_units:
       - quietmesh-notify-sample.service
       - quietmesh-notify-send.service
@@ -57,6 +59,35 @@
         create_home: false
         password_lock: true
 
+    - name: Install filesystem ACL tooling
+      ansible.builtin.package:
+        name: acl
+        state: present
+
+    - name: Inspect existing named ancestor ACLs
+      ansible.builtin.command:
+        argv: [/usr/bin/getfacl, -cp, "{{ item.0 }}"]
+      loop: "{{ notify_ancestors | product(notify_identities) | list }}"
+      register: notify_parent_acls
+      changed_when: false
+
+    - name: Grant traversal only without widening the existing ACL mask
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/setfacl
+          - --no-mask
+          - -m
+          - "u:{{ item.item.1 }}:--x"
+          - "{{ item.item.0 }}"
+      loop: "{{ notify_parent_acls.results }}"
+      when: "('user:' + item.item.1 + ':') not in item.stdout"
+
+    - name: Verify ancestor traversal as each service identity
+      ansible.builtin.command:
+        argv: [/usr/sbin/runuser, -u, "{{ item.1 }}", --, /usr/bin/test, -x, "{{ item.0 }}"]
+      loop: "{{ notify_ancestors | product(notify_identities) | list }}"
+      changed_when: false
+
     - name: Prepare isolated state directories
       ansible.builtin.file:
         path: "{{ item.path }}"
@@ -69,6 +100,25 @@
         - {path: "{{ notify_root }}/feed", owner: quietmesh-mcp, group: quietmesh-notify, mode: '2750'}
         - {path: "{{ notify_root }}/sender", owner: quietmesh-notify, group: quietmesh-notify, mode: '0700'}
         - {path: "{{ notify_root }}/credentials", owner: root, group: root, mode: '0700'}
+
+    - name: Verify notification state writable under service identities
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/runuser
+          - -u
+          - "{{ item.user }}"
+          - -g
+          - quietmesh-notify
+          - --
+          - /usr/bin/test
+          - "{{ item.flag }}"
+          - "{{ item.path }}"
+      loop:
+        - {user: quietmesh-mcp, flag: '-w', path: "{{ notify_root }}/feed"}
+        - {user: quietmesh-mcp, flag: '-x', path: "{{ notify_root }}/feed"}
+        - {user: quietmesh-notify, flag: '-w', path: "{{ notify_root }}/sender"}
+        - {user: quietmesh-notify, flag: '-x', path: "{{ notify_root }}/sender"}
+      changed_when: false
 
     - name: Ensure local libexec directory exists
       ansible.builtin.file:

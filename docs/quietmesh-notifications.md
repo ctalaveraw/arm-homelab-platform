@@ -27,7 +27,11 @@ From the R5C controller as runner, after reviewing and merging the platform PR:
     ansible-playbook -K ansible/playbooks/quietmesh-notify.yml
 
 This installs scripts and independent systemd units but does not enable the
-timers. The deployed MCP release must already support the compact status
+timers. The playbook installs ACL tooling and grants only named-user traversal
+on the two restricted storage ancestors, without modifying the existing ACL
+mask or replacing existing named entries. It verifies access as each service
+identity before installing units. If an existing ACL blocks traversal, review
+it explicitly rather than widening the mask or changing ownership. The deployed MCP release must already support the compact status
 view and both configured observation targets. In the existing Gotify UI,
 create a dedicated application named QuietMesh recovery and copy its
 application token (not an admin/client token). Enter it on the controller
@@ -85,3 +89,11 @@ unobserved status changes), not a general event ledger or terminal-job notifier.
 This is a small, Python standard-library delivery adapter; future platform
 backends can publish a typed projection without embedding Gotify in the model,
 storage engine, or device agent.
+
+## Repair an existing deployment
+
+Pull the reviewed platform fix and rerun the same playbook. It preserves the
+origin, token, sender outbox and tunnel state. If timers are already enabled,
+no additional credential enrollment is needed. Run both oneshot services and
+inspect their redacted diagnostics. A successful observer can still report an
+unavailable status if the underlying recovery view is stale or incomplete.

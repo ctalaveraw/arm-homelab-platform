@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -130,11 +131,29 @@ def now():
     return dt.datetime.now(dt.timezone.utc).timestamp()
 
 
+def safe_failure(exc):
+    """Return only fixed categories and numeric status; never exception text."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP failure (status={exc.code})"
+    if isinstance(exc, urllib.error.URLError):
+        return "Gotify connection failure"
+    if isinstance(exc, PermissionError):
+        return "filesystem permission denied"
+    if isinstance(exc, TimeoutError):
+        return "operation timed out"
+    if isinstance(exc, OSError):
+        return f"I/O failure (errno={exc.errno})" if type(exc.errno) is int else "I/O failure"
+    if isinstance(exc, ValueError):
+        return "input or status validation failed"
+    return "unexpected operation failure"
+
+
 def sample():
     try:
         data = projection(asyncio.run(query()), now())
-    except Exception:  # noqa: BLE001 - SDK failures must publish only an unavailable marker.
+    except Exception as exc:  # noqa: BLE001 - SDK failures must publish only an unavailable marker.
         # No raw exception, host payload, credential, or path goes to the feed.
+        print("Recovery observer unavailable:", safe_failure(exc), file=sys.stderr)
         data = {"schema": 1, "state": "unavailable", "sampled_at": now(),
                 "release_authorized": False}
     write_json(SAMPLE, data, 0o640)
@@ -268,7 +287,7 @@ if __name__ == "__main__":
             sender()
         else:
             raise ValueError("invalid mode")
-    except Exception:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        print("HOLD: recovery notification operation failed; inspect service health",
-              file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
+        action = sys.argv[1] if sys.argv[1:] in (["sample"], ["send"]) else "unknown"
+        print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
