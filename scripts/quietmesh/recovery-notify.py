@@ -18,7 +18,7 @@ from pathlib import Path
 # The deployment uses Python isolated mode (-I), so import only the sibling
 # module installed alongside this root-owned script, never the working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import notification_core as core  # noqa: E402
+import notification_core as core
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"

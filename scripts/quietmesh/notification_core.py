@@ -75,9 +75,7 @@ def validate(event):
         raise ValueError("invalid event semantics")
     if type(event["action_required"]) is not bool:
         raise ValueError("invalid action flag")
-    if event["action_required"]:
-        string(event["action"], 512)
-    elif event["action"] is not None:
+    if event["action_required"] or event["action"] is not None:
         string(event["action"], 512)
     if event["kind"] in ("hold", "action") and not event["action_required"]:
         raise ValueError("hold/action requires operator instruction")
