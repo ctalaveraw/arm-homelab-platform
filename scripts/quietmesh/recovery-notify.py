@@ -15,9 +15,15 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+# The deployment uses Python isolated mode (-I), so import only the sibling
+# module installed alongside this root-owned script, never the working directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import notification_core as core
+
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
 STATE = BASE / "sender/state.json"
+EVENTS = BASE / "sender/events-v2.sqlite3"
 PHASES = (
     "census_required", "historical_byte_match", "archive_qualification_required",
     "capture_admission_required", "admission_observed_recheck_required",
@@ -180,6 +186,10 @@ def safe_failure(exc):
         return "operation timed out"
     if isinstance(exc, OSError):
         return f"I/O failure (errno={exc.errno})" if type(exc.errno) is int else "I/O failure"
+    if isinstance(exc, core.EventConflict):
+        return "explicit event ID conflicts with recorded content"
+    if isinstance(exc, core.LedgerFull):
+        return "explicit event ledger full; operator maintenance required"
     if isinstance(exc, TokenFormatError):
         return "invalid Gotify application token format"
     if isinstance(exc, ValueError):
@@ -237,7 +247,7 @@ def effective(data, current):
             }}
 
 
-PROFILES = ("concise", "verbose", "json")
+PROFILES = core.PROFILES
 PRIORITIES = {"debug": 1, "info": 4, "warning": 6, "error": 8, "critical": 10}
 POLICIES = ("normal", "quiet", "debug")
 PROGRESS_INTERVAL = 15 * 60
@@ -284,6 +294,13 @@ def notification_event(value, data, previous=None, current=None):
     summary = f"{matched}/{total} volumes historically byte-matched"
     if delta:
         summary += f" ({delta:+d} since last delivered status)"
+    if previous.get("state") == "observed" and previous.get("plan_id") == value["plan_id"]:
+        admission_delta = (
+            phases["admission_observed_recheck_required"]
+            - previous["phases"]["admission_observed_recheck_required"]
+        )
+        if admission_delta:
+            summary += f"; admission receipts {admission_delta:+d} observed since last delivery"
     details = [
         f"{PHASE_LABELS[key]}: {phases[key]}"
         for key in PHASES if key != "historical_byte_match"
@@ -330,7 +347,7 @@ def notification_event(value, data, previous=None, current=None):
 
 
 def render_event(event, profile="concise"):
-    """Transport-neutral event -> Gotify native JSON payload (no Markdown dependency)."""
+    """Legacy v1 status presentation and Gotify payload adapter."""
     if profile not in PROFILES:
         raise ValueError("unknown notification profile")
     if profile == "json":
@@ -345,7 +362,7 @@ def render_event(event, profile="concise"):
                 for key, value in event["observed_at"].items()
             ]
             lines.append("Observed: " + " | ".join(times))
-        if profile == "verbose":
+        if profile in ("verbose", "debug"):
             lines.extend(("", json.dumps(event, sort_keys=True, ensure_ascii=False, indent=2)))
         body = "\n".join(lines)
     return {
@@ -451,6 +468,25 @@ def should_notify(changed, important, current, last_sent_at, policy):
     return last_sent_at is None or current - last_sent_at >= PROGRESS_INTERVAL
 
 
+def read_effective(sample_path, current):
+    try:
+        data = read_json(sample_path)
+        return data, effective(data, current)
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}, {"state": "unavailable"}
+
+
+def stale_routine(pending, last, current, value):
+    """Only discard superseded routine observations; never explicit urgent events."""
+    if important_transition(pending["value"], last):
+        return False
+    event = pending.get("event", {})
+    times = event.get("observed_at", {})
+    # Legacy entries lack source time; do not invent their observation age.
+    stale = bool(times) and any(not -5 <= current - timestamp(t) <= MAX_AGE for t in times.values())
+    return stale or important_transition(value, pending["value"])
+
+
 def reconcile(state_path, sample_path, current, send, profile="concise", policy="normal"):
     if policy not in POLICIES:
         raise ValueError("unknown notification policy")
@@ -461,6 +497,11 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
     except FileNotFoundError:
         state = {"last": None, "pending": None}
     delivered = False
+    data, value = read_effective(sample_path, current)
+    if state["pending"] is not None and stale_routine(state["pending"], state["last"], current, value):
+        # Don't advance last-delivered state for an unsent observation.
+        state["pending"] = None
+        write_json(state_path, state, 0o600)
     if state["pending"] is not None:
         pending = state["pending"]
         # Upgrade compatibility: retry the existing payload exactly once per attempt.
@@ -471,11 +512,6 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
         state = {"last": state["pending"]["value"], "pending": None, "last_sent_at": current}
         delivered = True
         write_json(state_path, state, 0o600)
-    try:
-        data = read_json(sample_path)
-        value = effective(data, current)
-    except (OSError, ValueError, TypeError, KeyError):
-        data, value = {}, {"state": "unavailable"}
     important = important_transition(value, state["last"])
     if not should_notify(meaningful_change(value, state["last"]) or important, important,
                          current, state.get("last_sent_at"), policy):
@@ -503,11 +539,93 @@ def preview(profile):
     print(json.dumps({"event": event, "payload": render_event(event, profile)}, indent=2))
 
 
+def diagnose(state_path, sample_path, event_path, current, policy="normal"):
+    """Redacted diagnostics only: no credentials, payloads, IDs or state writes."""
+    if policy not in POLICIES:
+        raise ValueError("invalid notification policy")
+    data, value = read_effective(sample_path, current)
+    report = {"feed": value["state"], "policy": policy,
+              "explicit_events": core.inspect(event_path)}
+    sampled = data.get("sampled_at")
+    if type(sampled) in (float, int):
+        report["sample_age_seconds"] = round(current - sampled)
+    try:
+        state = read_json(state_path)
+    except FileNotFoundError:
+        state = {"last": None, "pending": None}
+        report["status_state"] = "not_initialized"
+    else:
+        report["status_state"] = "initialized"
+    pending = state["pending"]
+    report["status_pending"] = pending is not None
+    age = state.get("last_sent_at")
+    report["status_last_accepted_age_seconds"] = round(current - age) if type(age) in (float, int) else None
+    important = important_transition(value, state["last"])
+    changed = meaningful_change(value, state["last"]) or important
+    report["status_decision"] = (
+        "retry_pending" if pending is not None and not stale_routine(pending, state["last"], current, value)
+        else "immediate" if important
+        else "unchanged" if not changed
+        else "routine_eligible" if should_notify(changed, important, current, age, policy)
+        else "routine_suppressed"
+    )
+    return report
+
+
+def gotify_payload(presentation):
+    return {"title": presentation["title"], "message": presentation["body"],
+            "priority": PRIORITIES[presentation["severity"]]}
+
+
+def require_state_mount():
+    result = subprocess.run(
+        ["/usr/bin/findmnt", "-kn", "-M", "/srv/storage/state", "-t", "ext4", "-o", "LABEL"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+    if result.stdout.strip() != "storage_sdcard":
+        raise ValueError("notification state mount unavailable")
+
+
+def enqueue_event(event, profile):
+    # Local, explicitly authorized producer only (sender filesystem identity).
+    # Never read provider credentials or invoke delivery here.
+    require_state_mount()
+    os.umask(0o077)
+    created = core.enqueue(EVENTS, event, now(), profile)
+    print("Explicit notification:", "queued" if created else "already recorded")
+
+
+def test_event(current):
+    """Operator-invoked synthetic transport check, not recovery evidence."""
+    instant = dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat()
+    identifier = str(uuid.uuid4())
+    return {
+        "schema": core.SCHEMA, "event_id": identifier, "operation_id": "notification-self-test",
+        "correlation_id": identifier, "source": "quietmesh.notification-test", "subject": "delivery",
+        "service": "QuietMesh notification", "type": "notification.self_test", "kind": "terminal",
+        "state": "completed", "verification": "reported", "severity": "info",
+        "headline": "Delivery test", "summary": "Synthetic test only. No recovery operation completed.",
+        "details": [], "action_required": False, "action": None, "occurred_at": instant,
+        "observed_at": instant, "emitted_at": instant,
+        "evidence": [{"source": "quietmesh.notification-test", "reference": "explicit operator self-test"}],
+    }
+
+
 def sender(profile="concise", policy="normal"):
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
     token = (creds / "token").read_text().removesuffix("\n")
-    changed = reconcile(STATE, SAMPLE, now(), lambda payload: deliver(origin, token, payload), profile, policy)
+    current = now()
+    def post(payload):
+        deliver(origin, token, payload)
+
+    # Explicit terminal/hold/action events always precede sampled progress and
+    # bypass quiet/normal coalescing. Failed entries back off independently.
+    outcome = core.dispatch_one(EVENTS, current, lambda presentation: post(gotify_payload(presentation)))
+    if outcome == "accepted":
+        print("Explicit notification: provider accepted")
+        return
+    changed = reconcile(STATE, SAMPLE, current, post, profile, policy)
     print("Recovery notification:", "delivered" if changed else "unchanged")
 
 
@@ -515,6 +633,19 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
             sample()
+        elif len(sys.argv) == 3 and sys.argv[1] == "retry":
+            require_state_mount()
+            core.retry_exhausted(EVENTS, sys.argv[2], now())
+            print("Explicit notification: retry queued")
+        elif len(sys.argv) in (2, 3) and sys.argv[1] in ("enqueue", "enqueue-test", "diagnose"):
+            if sys.argv[1] == "diagnose":
+                policy = sys.argv[2] if len(sys.argv) == 3 else "normal"
+                print(json.dumps(diagnose(STATE, SAMPLE, EVENTS, now(), policy), indent=2))
+            else:
+                profile = sys.argv[2] if len(sys.argv) == 3 else "concise"
+                event = (test_event(now()) if sys.argv[1] == "enqueue-test"
+                         else core.load_event(sys.stdin.buffer.read(core.MAX_EVENT_BYTES + 1)))
+                enqueue_event(event, profile)
         elif len(sys.argv) in (2, 3, 4) and sys.argv[1] in ("send", "preview"):
             profile = sys.argv[2] if len(sys.argv) >= 3 else "concise"
             policy = sys.argv[3] if len(sys.argv) == 4 else "normal"
@@ -529,6 +660,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

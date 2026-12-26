@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Operator-run controller acceptance. Never reads provider credentials.
+set -euo pipefail
+
+mode=${1:---read-only}
+if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery]" >&2
+    exit 2
+fi
+expected=home-phy-srv-deb-gitops-controller-01
+observed=$(hostname -s)
+echo "Controller: observed=$observed expected=$expected"
+if [[ "$observed" != "$expected" || $EUID != 0 ]]; then
+    echo "HOLD: run as root on the notification controller" >&2
+    exit 1
+fi
+label=$(findmnt -kn -M /srv/storage/state -t ext4 -o LABEL || true)
+echo "State mount: observed=${label:-missing} expected=storage_sdcard"
+if [[ "$label" != storage_sdcard ]]; then
+    echo "HOLD: notification state mount unavailable" >&2
+    exit 1
+fi
+source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+program=/usr/local/libexec/quietmesh-recovery-notify.py
+for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
+    src=${pair%%:*}
+    dest=${pair#*:}
+    if ! cmp -s -- "$source_dir/$src" "$dest"; then
+        echo "HOLD: installed $src differs from checkout" >&2
+        exit 1
+    fi
+    echo "PASS installed $src"
+done
+
+notify() {
+    /usr/sbin/runuser -u quietmesh-notify -- /usr/bin/python3 -IB "$program" "$@"
+}
+# Report exact service/timer state; no journal payloads or environment values.
+systemctl list-timers 'quietmesh-notify-*' --no-pager
+for unit in quietmesh-notify-sample.timer quietmesh-notify-send.timer; do
+    enabled=$(systemctl is-enabled "$unit" || true)
+    active=$(systemctl is-active "$unit" || true)
+    echo "$unit enabled=$enabled active=$active"
+done
+echo "=== Notification state before test (normal policy) ==="
+notify diagnose normal
+if [[ "$mode" == --test-delivery ]]; then
+    echo "=== Refresh observation and queue explicitly synthetic event ==="
+    systemctl start quietmesh-notify-sample.service
+    notify enqueue-test concise
+    # Only the existing isolated service has provider credentials and sends.
+    if ! systemctl start quietmesh-notify-send.service; then
+        echo "HOLD: sender service failed; inspect redacted service results" >&2
+        notify diagnose normal
+        exit 1
+    fi
+    echo "=== Notification state after sender ==="
+    notify diagnose normal
+    echo "Check phone for QuietMesh notification · Delivery test (synthetic only)."
+fi
+for unit in quietmesh-notify-sample.service quietmesh-notify-send.service; do
+    systemctl show "$unit" --property=Id,Result,ExecMainStatus --no-pager
+done
+echo "PASS controller inspection; phone receipt and observer freshness require review."

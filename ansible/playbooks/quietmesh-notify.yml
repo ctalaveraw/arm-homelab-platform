@@ -18,7 +18,7 @@
         that:
           - inventory_hostname == 'r5c'
           - ansible_connection == 'local'
-          - (quietmesh_notify_profile | default('concise')) in ['concise', 'verbose', 'json']
+          - (quietmesh_notify_profile | default('concise')) in ['concise', 'detailed', 'verbose', 'json', 'debug']
           - (quietmesh_notify_policy | default('normal')) in ['normal', 'quiet', 'debug']
 
     - name: Trigger state automount
@@ -138,6 +138,7 @@
         group: root
         mode: "{{ item.mode }}"
       loop:
+        - {src: notification_core.py, dest: notification_core.py, mode: '0644'}
         - {src: recovery-notify.py, dest: quietmesh-recovery-notify.py, mode: '0644'}
         - {src: notify-sample.sh, dest: quietmesh-notify-sample, mode: '0755'}
 
