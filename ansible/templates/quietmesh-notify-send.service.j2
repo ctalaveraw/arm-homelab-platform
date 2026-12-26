@@ -13,7 +13,7 @@ UMask=0077
 LoadCredential=origin:/srv/storage/state/services/quietmesh-notify/credentials/origin
 LoadCredential=token:/srv/storage/state/services/quietmesh-notify/credentials/token
 ExecStartPre=/usr/bin/bash -c 'test "$(/usr/bin/findmnt -kn -M /srv/storage/state -t ext4 -o LABEL)" = storage_sdcard'
-ExecStart=/usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py send
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py send {{ quietmesh_notify_profile | default('concise') }} {{ quietmesh_notify_policy | default('normal') }}
 TimeoutStartSec=40
 NoNewPrivileges=yes
 ProtectSystem=strict
