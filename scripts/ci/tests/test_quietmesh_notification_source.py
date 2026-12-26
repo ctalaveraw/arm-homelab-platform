@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_quietmesh_notify import NOW, notify
 from test_quietmesh_notification_receipts import batch_at, stamp
+from test_quietmesh_notify import NOW, notify
 
 sources = notify.sources
 core = notify.core
