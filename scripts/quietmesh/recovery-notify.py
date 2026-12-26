@@ -133,7 +133,7 @@ def now():
 def sample():
     try:
         data = projection(asyncio.run(query()), now())
-    except Exception:
+    except Exception:  # noqa: BLE001 - SDK failures must publish only an unavailable marker.
         # No raw exception, host payload, credential, or path goes to the feed.
         data = {"schema": 1, "state": "unavailable", "sampled_at": now(),
                 "release_authorized": False}
@@ -268,7 +268,7 @@ if __name__ == "__main__":
             sender()
         else:
             raise ValueError("invalid mode")
-    except Exception:
+    except Exception:  # noqa: BLE001 - process boundary must not log credentials or payloads.
         print("HOLD: recovery notification operation failed; inspect service health",
               file=sys.stderr)
         sys.exit(1)
