@@ -586,3 +586,21 @@ release, with no provider credentials or native host queries. Only the
 explicit checkpoint and its local lock are written; the status feed,
 terminal journal, durable notification outbox and source cursor are
 unchanged. The existing `--audit-journal` stays entirely read-only.
+
+### Controller sampler identity parity
+
+The live journal acceptance modes run with the same primary group
+(quietmesh-mcp) and explicit supplementary group (quietmesh-notify) as
+the sampler service. The notification root is root-owned and traversable
+through the latter group; a plain `runuser -u quietmesh-mcp` outside
+systemd may lack that supplemental group and hold with a filesystem
+permission error. The playbook verifies the exact sampler group context;
+the operator helper checks traversal and (for shadow writes) feed
+writability before invoking the sealed launcher. These checks do not
+change permissions, group membership, or existing checkpoints.
+
+If a previous live initialization held, first use the corrected acceptance
+helper. Do not delete or replace a baseline; if initialization reports
+one already exists, use `--check-shadow` rather than reinitializing.
+If the access preflight still holds, report the exact redacted HOLD and
+reconcile the actual ACL/identity evidence before changing anything.

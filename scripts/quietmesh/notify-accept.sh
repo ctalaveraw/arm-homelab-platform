@@ -35,6 +35,12 @@ done
 notify() {
     /usr/sbin/runuser -u quietmesh-notify -- /usr/bin/python3 -IB "$program" "$@"
 }
+
+# Match User, Group and SupplementaryGroups in the sampler systemd unit.
+# Do not grant permanent group membership or inherit unrelated groups.
+run_as_sampler() {
+    /usr/sbin/runuser -u quietmesh-mcp -g quietmesh-mcp -G quietmesh-notify -- "$@"
+}
 # Report exact service/timer state; no journal payloads or environment values.
 systemctl list-timers 'quietmesh-notify-*' --no-pager
 for unit in quietmesh-notify-sample.timer quietmesh-notify-send.timer; do
@@ -53,7 +59,17 @@ elif [[ "$mode" == --test-journal ]]; then
 elif [[ "$mode" == --test-shadow ]]; then
     notify journal-shadow-self-test
 elif [[ "$mode" == --audit-journal || "$mode" == --init-shadow || "$mode" == --check-shadow ]]; then
-    /usr/sbin/runuser -u quietmesh-mcp -- /usr/local/libexec/quietmesh-notify-sample "$mode"
+    notify_root=/srv/storage/state/services/quietmesh-notify
+    if ! run_as_sampler /usr/bin/test -x "$notify_root" || ! run_as_sampler /usr/bin/test -x "$notify_root/feed"; then
+        echo "HOLD: sampler service identity cannot traverse notification state" >&2
+        exit 1
+    fi
+    if [[ "$mode" != --audit-journal ]] && ! run_as_sampler /usr/bin/test -w "$notify_root/feed"; then
+        echo "HOLD: sampler service identity cannot write shadow checkpoint directory" >&2
+        exit 1
+    fi
+    echo "PASS sampler service identity state access"
+    run_as_sampler /usr/local/libexec/quietmesh-notify-sample "$mode"
 fi
 if [[ "$mode" == --test-delivery || "$mode" == --test-receipt ]]; then
     echo "=== Refresh observation and queue explicitly synthetic event ==="
