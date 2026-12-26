@@ -55,6 +55,16 @@
         QUIETMESH_OBSERVATION_TARGETS: "{{ quietmesh_observation_targets | default([]) | join(',') }}"
       changed_when: false
 
+    - name: Discover terminal producer in pinned release
+      ansible.builtin.stat:
+        path: "{{ quietmesh_release_path }}/ops/terminal_publish.py"
+        follow: false
+      register: quietmesh_terminal_producer
+
+    - name: Prepare persistent terminal receipt producer
+      ansible.builtin.include_tasks: ../tasks/quietmesh-terminal.yml
+      when: quietmesh_terminal_producer.stat.isreg | default(false)
+
     - name: Install pinned release systemd unit
       ansible.builtin.template:
         src: "{{ playbook_dir | dirname }}/templates/quietmesh-mcp.service.j2"

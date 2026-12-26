@@ -1,0 +1,72 @@
+---
+# The bounded journal is local durable controller state, separate from the
+# disposable runtime directory. No credentials or gateway write access.
+- name: Prepare fixed terminal receipt directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: /var/lib/quietmesh-terminal, owner: root, group: root, mode: '0755'}
+    - {path: /var/lib/quietmesh-terminal/journal, owner: runner, group: runner, mode: '0700'}
+    - {path: /var/lib/quietmesh-terminal/public, owner: runner, group: quietmesh-mcp, mode: '2750'}
+    - {path: /usr/local/lib/quietmesh-terminal, owner: root, group: root, mode: '0755'}
+    - {path: /usr/local/lib/quietmesh-terminal/gateway, owner: root, group: root, mode: '0755'}
+    - {path: /usr/local/lib/quietmesh-terminal/ops, owner: root, group: root, mode: '0755'}
+    - {path: /usr/local/lib/quietmesh-terminal/config, owner: root, group: root, mode: '0755'}
+
+- name: Provision immutable local receipt stream identity once
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - |
+        import os, uuid
+        path = "/var/lib/quietmesh-terminal/stream-id"
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444), "w") as stream:
+            os.fchmod(stream.fileno(), 0o444)
+            stream.write(uuid.uuid4().hex + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        fd = os.open(os.path.dirname(path), os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    creates: /var/lib/quietmesh-terminal/stream-id
+
+- name: Install receipt producer from sealed MCP release
+  ansible.builtin.copy:
+    remote_src: true
+    src: "{{ quietmesh_release_path }}/{{ item }}"
+    dest: "/usr/local/lib/quietmesh-terminal/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - gateway/receipt_ledger.py
+    - gateway/terminal_snapshot.py
+    - ops/receipt_ledger.py
+    - ops/controller_receipt.py
+    - ops/terminal_publish.py
+    - config/recovery-compare02.json
+
+- name: Install fixed local receipt launcher
+  ansible.builtin.copy:
+    src: "{{ playbook_dir | dirname | dirname }}/scripts/quietmesh/terminal-receipts.sh"
+    dest: /usr/local/sbin/quietmesh-terminal-receipts
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Validate producer and publish current bounded snapshot
+  ansible.builtin.command:
+    argv:
+      - /usr/local/sbin/quietmesh-terminal-receipts
+      - publish
+  become_user: runner
+  register: quietmesh_terminal_snapshot
+  changed_when: (quietmesh_terminal_snapshot.stdout | from_json).changed | bool
