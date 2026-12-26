@@ -1,0 +1,53 @@
+"""Verify operator/deployment identity parity without running host commands."""
+
+import re
+import subprocess
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+class NotificationIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.helper = (ROOT / "scripts/quietmesh/notify-accept.sh").read_text()
+        unit = (ROOT / "ansible/templates/quietmesh-notify-sample.service.j2").read_text()
+        fields = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line)
+        self.expected = [
+            "-u", fields["User"], "-g", fields["Group"], "-G", fields["SupplementaryGroups"], "--",
+        ]
+        playbook = yaml.safe_load((ROOT / "ansible/playbooks/quietmesh-notify.yml").read_text())
+        self.tasks = playbook[0]["tasks"]
+
+    def test_manual_sampler_matches_systemd_credentials(self):
+        match = re.search(r"^run_as_sampler\(\) \{\n.*?^\}", self.helper, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match)
+        # Substitute a recorder, never invoke real runuser or the controller launcher.
+        definition = match.group().replace("/usr/sbin/runuser", "record_args")
+        result = subprocess.run(
+            ["bash", "-c", 'record_args() { printf "%s\\n" "$@"; }\n'
+             + definition + '\nrun_as_sampler /usr/local/libexec/quietmesh-notify-sample --init-shadow'],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertEqual(result.stdout.splitlines(), [
+            *self.expected, "/usr/local/libexec/quietmesh-notify-sample", "--init-shadow",
+        ])
+
+    def test_deployment_probe_matches_service_credentials(self):
+        task = next(task for task in self.tasks if task["name"] == "Verify sampler state access with exact service groups")
+        argv = task["ansible.builtin.command"]["argv"]
+        self.assertEqual(argv[:8], ["/usr/sbin/runuser", *self.expected])
+        self.assertIn({"flag": "-x", "path": "{{ notify_root }}"}, task["loop"])
+        self.assertIn({"flag": "-w", "path": "{{ notify_root }}/feed"}, task["loop"])
+
+    def test_live_modes_preflight_under_same_identity(self):
+        self.assertIn('run_as_sampler /usr/bin/test -x "$notify_root"', self.helper)
+        self.assertIn('run_as_sampler /usr/bin/test -w "$notify_root/feed"', self.helper)
+        self.assertIn('run_as_sampler /usr/local/libexec/quietmesh-notify-sample "$mode"', self.helper)
+        self.assertNotIn('/usr/sbin/runuser -u quietmesh-mcp -- /usr/local/libexec/quietmesh-notify-sample', self.helper)
+
+
+if __name__ == "__main__":
+    unittest.main()
