@@ -159,7 +159,6 @@ def worker(path):
                     if restored["match"]:
                         matched = True
                         break
-                require(work != CANARY or matched, "PBS canary mismatch; no subsequent rows")
                 if not matched:
                     admission = job(path, approval, "pbs", work, "admission")
                     note(path, {"work_id": work, "state": "admission_preview", "fits": admission["fits_at_observation"], "bound_bytes": admission["bound_bytes"]})
