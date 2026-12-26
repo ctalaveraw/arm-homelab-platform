@@ -346,10 +346,9 @@ The complete batch is validated before any queue write; capacity exhaustion
 or conflicting ID rolls back all new rows. Exact replay after restart is
 deduplicated by the existing durable ledger; prior accepted and exhausted
 records remain intact. Empty eligible batches do not initialize the ledger.
-This keeps the source cursor separate: a future source adapter must commit
-its own cursor only after successful batch admission, and re-read a page
-on interruption. No source retention or cursor advancement is implemented
-by this bridge. It does not detect upstream gaps independently.
+This standalone batch bridge does not track a source cursor. An automatic
+reader must instead use the transactional source-page boundary described
+below; it must not advance an external cursor around this CLI.
 
 The caller supplies a fixed occurrence-time activation cutoff (RFC3339 UTC
 or explicit offset) to exclude pre-activation events. It is **not** a
@@ -383,6 +382,54 @@ duplicates=1; a single clearly synthetic phone notification titled
 "QuietMesh receipt test · Operation accepted". Higher-priority existing
 events may be sent first; the timer continues delivery. No actual workflow
 receipt is made up or replayed. Existing v2 ledger/table, retry semantics,
-v1 status and Gotify configuration are unchanged. The forthcoming source
-contract, automatic producer, durable source cursor, and live operational
+v1 status and Gotify configuration are unchanged. The upstream source contract, automatic producer and live operational
 terminal receipt are separately gated.
+
+## Transactional source-page boundary
+
+`notification_source.py` and `schemas/notification-source-page-v1.json`
+define a notification-side internal adapter contract, not an MCP wire
+contract. They do not enable a reader, source permissions, new timer,
+network access, automatic source activation, or historical delivery.
+Existing standalone receipt and event admission continue unchanged.
+
+A trusted future adapter explicitly activates a source with a stable logical
+source name, immutable stream identity (including the journal incarnation),
+exact initial cursor and fixed occurrence cutoff. Repeating that exact
+activation is safe; changing any of these values holds. Never infer a new
+activation from a remote head, automatically reset a cursor, or skip a gap.
+No production activation CLI is exposed by this increment.
+
+Pages contain at most 32 contiguous rows after the stored cursor, with a
+128 KiB serialized limit. Native rows require explicitly verified source
+eligibility and the normalized receipt. An immutable historical or synthetic
+row may be explicitly excluded; unresolved native eligibility stops the
+entire page. Native receipts whose occurrence predates activation are
+accounted for without generating an event. The adapter must establish
+source authenticity, stable ordering, receipt identity, immutable evidence
+and eligibility before supplying the page. A read-only projection with
+unknown eligibility is not authorization to deliver.
+
+The existing SQLite ledger and source cursor share one transaction.
+Malformed rows, changed stream identity, conflicting events and exhausted
+queue capacity cannot advance the cursor. An exact retry of the last
+committed page is acknowledged without reopening previously admitted
+events. Other stale or overlapping pages hold; the adapter must reread from
+the stored cursor. An empty page leaves progress unchanged. Provider
+acceptance and phone receipt remain separate from page admission; this
+does not claim exactly-once network delivery.
+
+Migration is additive: the source table is initialized only by explicit
+activation; existing pending, accepted and exhausted events are unchanged.
+Rollback to a version without source ingestion leaves the additional table
+untouched. Never delete the ledger to reset a source.
+
+After applying the existing playbook, run the isolated cursor fixture:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-source
+
+This uses a temporary ledger to verify admission and exact replay. It does
+not activate a production source, enqueue a real event, send to a provider
+or request a phone check. The existing controller inspection is read-only.
+Actual source connection and operational terminal acceptance require a
+separate review with the producer owner.

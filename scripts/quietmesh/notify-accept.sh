@@ -3,8 +3,8 @@
 set -euo pipefail
 
 mode=${1:---read-only}
-if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt ) ]]; then
-    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt]" >&2
+if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source]" >&2
     exit 2
 fi
 expected=home-phy-srv-deb-gitops-controller-01
@@ -22,7 +22,7 @@ if [[ "$label" != storage_sdcard ]]; then
 fi
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 program=/usr/local/libexec/quietmesh-recovery-notify.py
-for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notification_receipts.py:/usr/local/libexec/notification_receipts.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
+for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notification_receipts.py:/usr/local/libexec/notification_receipts.py" "notification_source.py:/usr/local/libexec/notification_source.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
     src=${pair%%:*}
     dest=${pair#*:}
     if ! cmp -s -- "$source_dir/$src" "$dest"; then
@@ -44,6 +44,9 @@ for unit in quietmesh-notify-sample.timer quietmesh-notify-send.timer; do
 done
 echo "=== Notification state before test (normal policy) ==="
 notify diagnose normal
+if [[ "$mode" == --test-source ]]; then
+    notify source-self-test
+fi
 if [[ "$mode" == --test-delivery || "$mode" == --test-receipt ]]; then
     echo "=== Refresh observation and queue explicitly synthetic event ==="
     systemctl start quietmesh-notify-sample.service
@@ -69,4 +72,8 @@ fi
 for unit in quietmesh-notify-sample.service quietmesh-notify-send.service; do
     systemctl show "$unit" --property=Id,Result,ExecMainStatus --no-pager
 done
-echo "PASS controller inspection; phone receipt and observer freshness require review."
+if [[ "$mode" == --test-source ]]; then
+    echo "PASS controller inspection and isolated source cursor test; no delivery attempted."
+else
+    echo "PASS controller inspection; phone receipt and observer freshness require review."
+fi

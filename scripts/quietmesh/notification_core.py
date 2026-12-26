@@ -172,12 +172,8 @@ def connect(path):
     return db
 
 
-def enqueue_batch(path, events, current, profile="concise"):
-    """Validate before writing; atomically admit the bounded batch or none.
-
-    Replaying exact IDs is harmless. A conflicting ID or full ledger rolls
-    back all new rows in this transaction, including earlier valid rows.
-    """
+def prepare_events(events, current, profile):
+    """Validate the entire bounded batch before beginning a transaction."""
     if (not isinstance(events, list) or len(events) > MAX_BATCH_EVENTS
             or profile not in PROFILES or not math.isfinite(current)):
         raise ValueError("invalid queue batch")
@@ -187,27 +183,41 @@ def enqueue_batch(path, events, current, profile="concise"):
         if event_time(event["emitted_at"]) > current + 5:
             raise ValueError("event emission in the future")
         prepared.append((event, canonical))
+    return prepared
+
+
+def insert_prepared(db, prepared, current, profile):
+    """Internal transaction primitive; caller owns the write lock and commit."""
+    if not db.in_transaction:
+        raise ValueError("queue insertion requires transaction")
     result = {"created": 0, "duplicates": 0}
+    total = db.execute("SELECT count(*) FROM events").fetchone()[0]
+    for event, canonical in prepared:
+        existing = db.execute("SELECT event FROM events WHERE id=?", (event["event_id"],)).fetchone()
+        if existing:
+            if existing[0] != canonical:
+                raise EventConflict("event ID conflict")
+            result["duplicates"] += 1
+            continue
+        if total >= MAX_EVENTS:
+            raise LedgerFull("event ledger full")
+        db.execute("INSERT INTO events VALUES (?,?,?,'pending',0,?,?,NULL,?)",
+                   (event["event_id"], canonical, profile, current, current,
+                    SEVERITIES.index(event["severity"])))
+        total += 1
+        result["created"] += 1
+    return result
+
+
+def enqueue_batch(path, events, current, profile="concise"):
+    """Validate before writing; atomically admit the bounded batch or none."""
+    prepared = prepare_events(events, current, profile)
     if not prepared:
-        return result
+        return {"created": 0, "duplicates": 0}
     db = connect(path)
     try:
         db.execute("BEGIN IMMEDIATE")
-        total = db.execute("SELECT count(*) FROM events").fetchone()[0]
-        for event, canonical in prepared:
-            existing = db.execute("SELECT event FROM events WHERE id=?", (event["event_id"],)).fetchone()
-            if existing:
-                if existing[0] != canonical:
-                    raise EventConflict("event ID conflict")
-                result["duplicates"] += 1
-                continue
-            if total >= MAX_EVENTS:
-                raise LedgerFull("event ledger full")
-            db.execute("INSERT INTO events VALUES (?,?,?,'pending',0,?,?,NULL,?)",
-                       (event["event_id"], canonical, profile, current, current,
-                        SEVERITIES.index(event["severity"])))
-            total += 1
-            result["created"] += 1
+        result = insert_prepared(db, prepared, current, profile)
         db.commit()
         return result
     finally:
