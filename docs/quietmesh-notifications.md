@@ -59,7 +59,10 @@ Docker service on R5C, the numeric controller address
 `http://10.0.0.50:8080` is allowed only if the kernel reports a local route.
 No cleartext HTTP to any other machine, DNS aliases or redirect is accepted.
 The sender does not use an HTTP proxy. HTTPS uses normal certificate checks.
-The token is sent in an HTTP header, not in the query string.
+The token is sent in an HTTP header, not in the query string. Tokens are
+opaque: punctuation is accepted, but empty values, whitespace, control
+characters and oversized values are rejected. Do not regenerate a known-good
+token merely because it contains punctuation.
 
     ansible-playbook -K ansible/playbooks/quietmesh-notify.yml -e quietmesh_notify_activate=true
     sudo systemctl start quietmesh-notify-sample.service

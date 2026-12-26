@@ -131,6 +131,19 @@ def now():
     return dt.datetime.now(dt.timezone.utc).timestamp()
 
 
+class TokenFormatError(ValueError):
+    """Credential cannot be safely represented as one HTTP header value."""
+
+
+def validate_token(token):
+    # Gotify application tokens are opaque; do not assume URL-safe alphabet.
+    # Accept visible ASCII only, rejecting whitespace and control characters
+    # (including CR/LF) before building the HTTP header.
+    if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,1024}", token):
+        raise TokenFormatError("invalid Gotify application token")
+    return token
+
+
 def safe_failure(exc):
     """Return only fixed categories and numeric status; never exception text."""
     if isinstance(exc, urllib.error.HTTPError):
@@ -143,6 +156,8 @@ def safe_failure(exc):
         return "operation timed out"
     if isinstance(exc, OSError):
         return f"I/O failure (errno={exc.errno})" if type(exc.errno) is int else "I/O failure"
+    if isinstance(exc, TokenFormatError):
+        return "invalid Gotify application token format"
     if isinstance(exc, ValueError):
         return "input or status validation failed"
     return "unexpected operation failure"
@@ -232,8 +247,7 @@ def endpoint(origin):
 
 
 def deliver(origin, token, body):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{8,256}", token):
-        raise ValueError("invalid Gotify application token")
+    token = validate_token(token)
     request = urllib.request.Request(
         endpoint(origin),
         data=json.dumps({"title": "QuietMesh recovery", "message": body,
@@ -274,7 +288,7 @@ def reconcile(state_path, sample_path, current, send):
 def sender():
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
-    token = (creds / "token").read_text().strip()
+    token = (creds / "token").read_text().removesuffix("\n")
     changed = reconcile(STATE, SAMPLE, now(), lambda body: deliver(origin, token, body))
     print("Recovery notification:", "delivered" if changed else "unchanged")
 

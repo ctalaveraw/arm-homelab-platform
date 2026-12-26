@@ -83,6 +83,26 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(notify.safe_failure(error), "HTTP failure (status=401)")
         self.assertEqual(notify.safe_failure(TimeoutError("secret")), "operation timed out")
 
+    def test_opaque_token_header(self):
+        # Synthetic credential with punctuation; never use actual credentials.
+        token = "A+example.token!~$%&=/-_"
+        with patch.object(notify.urllib.request, "build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.status = 200
+            notify.deliver("https://gotify.example", token, "fixture")
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_header("X-gotify-key"), token)
+            self.assertEqual(request.full_url, "https://gotify.example/message")
+
+    def test_token_rejects_header_injection(self):
+        for value in ("", "a b", "a\t", "a\r\nX-Injected: yes", "a\n",
+                      "a\x00", "a\x7f", "a\u00e9", "a" * 1025, None):
+            with self.subTest(value=repr(value)), self.assertRaises(notify.TokenFormatError):
+                notify.validate_token(value)
+        self.assertEqual(notify.validate_token("A"), "A")
+        self.assertEqual(notify.safe_failure(notify.TokenFormatError("private")),
+                         "invalid Gotify application token format")
+
     def test_endpoint_policy(self):
         self.assertEqual(notify.endpoint("https://gotify.example"), "https://gotify.example/message")
         for value in ("http://gotify.example:8080", "http://127.0.0.1:80",
