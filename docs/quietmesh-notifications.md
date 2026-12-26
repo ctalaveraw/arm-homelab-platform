@@ -484,3 +484,52 @@ not activate a production source, enqueue a real event, send to a provider
 or request a phone check. The existing controller inspection is read-only.
 Actual source connection and operational terminal acceptance require a
 separate review with the producer owner.
+
+## N4 terminal journal shadow audit (read-only)
+
+The parent controller journal exposes a bounded v1 read-only projection
+through `recovery_workplan(view="terminal_journal", offset=...)`. Its current
+contract deliberately marks every row and the whole envelope delivery,
+execution and release ineligible. A connected journal is not a trusted
+notification source and a reported accepted outcome is not proof of
+independent verification or cleanup.
+
+This optional diagnostic uses the existing sampler identity and pinned MCP
+release interpreter; it calls only the fixed terminal_journal view, with
+successive 10-row pages (at most 512 rows / 52 requests, 90-second total
+timeout). The parent view reads the local snapshot, not native host queries.
+It validates the fixed schema, immutable publication stream/time/total,
+cursor sequence, exact page size, receipt and operation-attempt identity
+uniqueness, chronology and required negative authorization flags. If
+publication changes during traversal, a malformed page arrives or the
+view is unavailable, the entire audit holds; no partial success or
+automatic restart is reported.
+
+The summary exposes only stream identity, publication time/age, counts by
+origin/reported outcome, unknown postconditions and a deterministic
+projection SHA-256. It is a fingerprint of the returned ordered rows, not
+a signature, independently validated canonical receipt hash, or historical
+prefix proof. Snapshot age is not job freshness. An empty connected
+publication is distinct from an unsupported/disconnected view. Unknown
+postconditions stay unknown. The audit includes historical/synthetic
+records only in counts; it never translates any row into a notification
+or advances the production cursor. A future eligible projection requires
+a separately reviewed trust and final disposition boundary.
+
+After applying the notification playbook, the isolated fixture can be run
+before or after the parent gateway rollout:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-journal
+
+After the parent gateway rollout and journal connection are accepted,
+optionally exercise the actual read interface:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --audit-journal
+
+The standard acceptance helper still reports the normal/15 sampled
+diagnostic view. The journal audit runs as quietmesh-mcp, not the sender,
+has no Gotify credentials, changes no permissions, and doesn't write feed,
+cursor, outbox or journal state. No periodic audit timer is installed.
+If the live view isn't available yet, the offline acceptance is sufficient
+for this increment; retry the live audit only after the parent is ready.
+There is no historical import, activation, provider send or phone check.
