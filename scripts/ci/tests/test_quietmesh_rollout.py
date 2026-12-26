@@ -89,6 +89,14 @@ exit "${FAIL_SSH:-0}"
         self.assertIn(f"'{digest}'", trace)
         self.assertIn("git pull --ff-only github main", trace)
 
+    def test_gateway_only_explicit_mode(self):
+        result = self.invoke("--gateway-only", str(self.repo), tty=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        trace = (self.root / "trace").read_text()
+        self.assertIn("QUIETMESH_GATEWAY_ONLY=yes", trace)
+        self.assertIn("QUIETMESH_PROVISION_PBS_AUDIT=no", trace)
+        self.assertIn(self.sha, trace)
+
     def test_rollout_transfer_failure_stops(self):
         self.env["FAIL_COPY"] = "yes"
         result = self.invoke("--rollout", str(self.repo), tty=True)

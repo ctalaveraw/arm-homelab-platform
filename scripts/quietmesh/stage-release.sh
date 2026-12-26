@@ -6,10 +6,16 @@ umask 077
 die() { echo "FAIL: $*" >&2; exit 1; }
 
 rollout=no
-if [[ ${1:-} == --rollout ]]; then
+gateway_only=no
+audit=yes
+if [[ ${1:-} == --rollout || ${1:-} == --gateway-only ]]; then
     rollout=yes
+    if [[ $1 == --gateway-only ]]; then
+        gateway_only=yes
+        audit=no
+    fi
     shift
-    [[ $# == 1 || $# == 2 ]] || die "Usage: stage-release.sh --rollout MCP_REPO [REVIEWED_SHA]"
+    [[ $# == 1 || $# == 2 ]] || die "Usage: stage-release.sh --rollout|--gateway-only MCP_REPO [REVIEWED_SHA]"
     [[ -t 0 && -t 1 ]] || die "Run rollout from a foreground terminal"
 else
     [[ $# == 2 ]] || die "Usage: stage-release.sh MCP_REPO FULL_COMMIT_SHA"
@@ -88,7 +94,7 @@ printf '\nRELEASE_SHA=%s\nARCHIVE=%s\nARCHIVE_SHA256=%s\n' "$revision" "$archive
 if [[ $rollout == yes ]]; then
     # All interpolated arguments have already passed strict validation.
     # Keep passwords and sudo prompts attached to a foreground terminal.
-    cmd="cd /srv/platform && test \"\$(git branch --show-current)\" = main && test -z \"\$(git status --porcelain)\" && git pull --ff-only github main && QUIETMESH_PROVISION_PBS_AUDIT=yes bash scripts/quietmesh/rollout-storage.sh '$revision' '$archive' '$digest' '$uv' '$evidence'"
+    cmd="cd /srv/platform && test \"\$(git branch --show-current)\" = main && test -z \"\$(git status --porcelain)\" && git pull --ff-only github main && QUIETMESH_GATEWAY_ONLY=$gateway_only QUIETMESH_PROVISION_PBS_AUDIT=$audit bash scripts/quietmesh/rollout-storage.sh '$revision' '$archive' '$digest' '$uv' '$evidence'"
     if [[ $local_controller == yes ]]; then
         bash -c "$cmd"
     else
