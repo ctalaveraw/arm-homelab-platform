@@ -74,6 +74,15 @@ class NotifyTests(unittest.TestCase):
             self.assertIn("unavailable", sent[-1])
             self.assertFalse(notify.reconcile(state, sample, NOW + 302, sent.append))
 
+    def test_error_diagnostics_are_redacted(self):
+        self.assertEqual(notify.safe_failure(PermissionError(13, "secret", "/private/token")),
+                         "filesystem permission denied")
+        self.assertEqual(notify.safe_failure(OSError(5, "secret")), "I/O failure (errno=5)")
+        self.assertEqual(notify.safe_failure(ValueError("secret")), "input or status validation failed")
+        error = notify.urllib.error.HTTPError("https://secret", 401, "secret", {}, None)
+        self.assertEqual(notify.safe_failure(error), "HTTP failure (status=401)")
+        self.assertEqual(notify.safe_failure(TimeoutError("secret")), "operation timed out")
+
     def test_endpoint_policy(self):
         self.assertEqual(notify.endpoint("https://gotify.example"), "https://gotify.example/message")
         for value in ("http://gotify.example:8080", "http://127.0.0.1:80",
