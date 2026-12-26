@@ -1,0 +1,87 @@
+# QuietMesh recovery notifications — opt-in controller service
+
+This is a recovery status observer, not a recovery executor. It reuses the
+existing `recovery_workplan(view="status")` tool through local stdio. No
+OpenAI call, additional remote SSH key, host rollout, root shell, or native
+storage command is introduced. A two-minute sample reads existing snapshots;
+a separate one-minute delivery timer sends changes to Gotify. Neither timer
+starts or stops a recovery job or restarts the tunnel.
+
+The feed contains only the plan ID, phase counts, bounded latest native job
+receipt counts, observation timestamps and admission-fit preview. A changed
+sample, outage or return to visibility triggers a notification. Timestamp-only
+changes do not. A census count of zero does not establish terminal native
+job or controller cleanup acceptance. Partial/stale observations are reported
+as unavailable, never zero. No capacity is reserved, no recovery or release is
+authorized. Standalone native units without matching receipts are not inferred
+to have succeeded. While the gateway computes the status from existing
+snapshots, it does not run a new census or rehash any source.
+
+## Install and activate
+
+From the R5C controller as runner, after reviewing and merging the platform PR:
+
+    cd /srv/platform
+    git switch main
+    git pull --ff-only github main
+    ansible-playbook -K ansible/playbooks/quietmesh-notify.yml
+
+This installs scripts and independent systemd units but does not enable the
+timers. The deployed MCP release must already support the compact status
+view and both configured observation targets. In the existing Gotify UI,
+create a dedicated application named QuietMesh recovery and copy its
+application token (not an admin/client token). Enter it on the controller
+in a foreground terminal. Do not put it in Git, shell arguments or chat.
+
+    sudo -v
+    sudo /bin/bash -c '
+      set -euo pipefail
+      umask 077
+      d=/srv/storage/state/services/quietmesh-notify/credentials
+      test "$(findmnt -kn -M /srv/storage/state -t ext4 -o LABEL)" = storage_sdcard
+      test -d "$d"
+      read -r -p "Gotify origin (HTTPS or controller-local IPv4 port 8080): " origin </dev/tty
+      read -r -s -p "Gotify application token: " token </dev/tty
+      printf "\n" >/dev/tty
+      test -n "$origin" && test -n "$token"
+      for f in origin token; do test ! -e "$d/$f" && test ! -L "$d/$f"; done
+      printf "%s\n" "$origin" > "$d/origin"
+      printf "%s\n" "$token" > "$d/token"
+      unset token origin
+    '
+
+Use a verified HTTPS origin if available. For the existing LAN-bound Gotify
+Docker service on R5C, the numeric controller address
+`http://10.0.0.50:8080` is allowed only if the kernel reports a local route.
+No cleartext HTTP to any other machine, DNS aliases or redirect is accepted.
+The sender does not use an HTTP proxy. HTTPS uses normal certificate checks.
+The token is sent in an HTTP header, not in the query string.
+
+    ansible-playbook -K ansible/playbooks/quietmesh-notify.yml -e quietmesh_notify_activate=true
+    sudo systemctl start quietmesh-notify-sample.service
+    sudo systemctl start quietmesh-notify-send.service
+    systemctl list-timers 'quietmesh-notify-*' --no-pager
+    sudo journalctl -u quietmesh-notify-sample -u quietmesh-notify-send -n 30 --no-pager
+
+Expect an observed sample and a Gotify baseline message (or unchanged if
+already delivered). Check the app notification and run the sender again:
+unchanged status should not redeliver. If Gotify is unreachable, the sender
+reports failure and retries from its persistent outbox. Delivery is at-least-once:
+a crash or lost HTTP acknowledgment may repeat a notification. A pending
+message includes source timestamps; delivery time is not observation time.
+Do not delete sender state merely to retry delivery. Credentials are root-only
+on SD, loaded by systemd, and unavailable to the sample service. The sender
+cannot read the QuietMesh MCP release, runtime or credential tree. No raw
+payload, source hashes, commands or secret is placed in the feed.
+
+Both timers are enabled on boot only after opt-in; a missing SD mount prevents
+writes. To stop optional notifications without touching recovery or the tunnel:
+
+    sudo systemctl disable --now quietmesh-notify-sample.timer quietmesh-notify-send.timer
+    sudo systemctl stop quietmesh-notify-sample.service quietmesh-notify-send.service
+
+The sender currently has one durable pending message (coalesces intermediate
+unobserved status changes), not a general event ledger or terminal-job notifier.
+This is a small, Python standard-library delivery adapter; future platform
+backends can publish a typed projection without embedding Gotify in the model,
+storage engine, or device agent.

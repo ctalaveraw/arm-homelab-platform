@@ -1,0 +1,21 @@
+[Unit]
+Description=QuietMesh read-only recovery notification sample
+After=quietmesh-mcp.service srv-storage-state.mount
+RequiresMountsFor=/srv/storage/state
+BindsTo=srv-storage-state.mount
+
+[Service]
+Type=oneshot
+User=quietmesh-mcp
+Group=quietmesh-mcp
+SupplementaryGroups=quietmesh-notify
+UMask=0077
+ExecStartPre=/usr/bin/bash -c 'test "$(/usr/bin/findmnt -kn -M /srv/storage/state -t ext4 -o LABEL)" = storage_sdcard'
+ExecStart=/usr/local/libexec/quietmesh-notify-sample
+TimeoutStartSec=110
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+ReadWritePaths=/srv/storage/state/services/quietmesh-notify/feed

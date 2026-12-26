@@ -1,0 +1,10 @@
+[Unit]
+Description=Deliver QuietMesh recovery notifications and retry failures
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
