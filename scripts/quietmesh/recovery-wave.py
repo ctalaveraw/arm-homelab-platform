@@ -1,0 +1,250 @@
+#!/usr/bin/python3
+"""R5C local operator: explicit COMPARE02 approval, private SSH, detached systemd jobs."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import pwd
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BASE = Path("/home/runner/.local/state/quietmesh-recovery")
+PROFILE = "pve01-vault01-compare02"
+HOSTS = {"pve": "10.0.0.3", "pbs": "10.0.0.121"}
+PINS = Path("/srv/storage/state/services/quietmesh-mcp/observations")
+CANARY = "78bdba01c36a12e71bb9b819a2896b9a7a63738a151f6c11aa1d219f6346f55b"
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def write(path, raw):
+    with path.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def note(path, event):
+    with (path / "events.jsonl").open("a") as stream:
+        stream.write(json.dumps({"at": int(time.time()), **event}, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    print(json.dumps(event), flush=True)
+
+
+def release_path():
+    p = run(["sudo", "cat", "/run/quietmesh-mcp/release"], stdout=subprocess.PIPE).stdout.decode().strip()
+    require(re.fullmatch(r"/srv/apps/quietmesh-mcp/releases/[a-f0-9]{40}", p), "release pointer")
+    return Path(p)
+
+
+def ssh_base(path, role):
+    sockets = Path("/tmp") / ("quietmesh-wave-" + str(os.getuid()))
+    sockets.mkdir(mode=0o700, exist_ok=True)
+    require(sockets.resolve() == sockets and sockets.stat().st_uid == os.getuid() and not sockets.stat().st_mode & 0o077, "SSH socket directory")
+    return ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={path / (role + '.known_hosts')}", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"ControlPath={sockets / (path.name[:20] + role)}", "-o", "ConnectTimeout=10"]
+
+
+def connect(path):
+    for role, host in HOSTS.items():
+        pin = path / (role + ".known_hosts")
+        if not pin.exists():
+            write(pin, run(["sudo", "cat", str(PINS / (role + ".known_hosts"))], stdout=subprocess.PIPE).stdout)
+        run(["ssh-keygen", "-F", host, "-f", str(pin)], stdout=subprocess.DEVNULL)
+        args = ssh_base(path, role)
+        if subprocess.run([*args, "-O", "check", "root@" + host], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            run([*args, "-M", "-N", "-f", "-o", "ControlPersist=24h", "root@" + host])
+
+
+def remote(path, role, command, raw=None):
+    args = ssh_base(path, role)
+    host = "root@" + HOSTS[role]
+    run([*args, "-O", "check", host], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return run([*args, "-o", "BatchMode=yes", host, command], input=raw, stdout=subprocess.PIPE).stdout
+
+
+def cmd(path, approval, action, *args):
+    stage = "/root/quietmesh-rollout-" + approval["release"]
+    return "cd " + stage + " && " + shlex.join(["/usr/bin/python3", "-B", "-m", "ops.recovery_wave", action, path.name, *args])
+
+
+def job(path, approval, role, work, mode, index=-1):
+    args = ("--work-id", work, "--mode", mode, "--candidate", str(index))
+    query = cmd(path, approval, "result", *args)
+    ident = {"run_id": path.name, "work_id": work, "mode": mode, "candidate_index": index}
+    unit = "qm-recovery-" + fingerprint(ident)[:40]
+    result = json.loads(remote(path, role, query))
+    if result["state"] == "not_started":
+        note(path, {"phase": mode, "work_id": work, "candidate": index, "state": "submitted"})
+        stage = "/root/quietmesh-rollout-" + approval["release"]
+        launch = ["systemd-run", "--quiet", "--unit", unit, "--property=Type=exec", "--property=UMask=0077", "--working-directory=" + stage, "/usr/bin/python3", "-B", "-m", "ops.recovery_wave", "step", path.name, *args]
+        remote(path, role, shlex.join(launch))
+    while result["state"] in ("not_started", "pending_or_interrupted"):
+        state = remote(path, role, "systemctl show " + unit + " -p ActiveState --value").decode().strip()
+        if state not in ("active", "activating", "deactivating"):
+            result = json.loads(remote(path, role, query))
+            require(result["state"] == "accepted", "native step held or lost; inspect unit " + unit)
+            break
+        time.sleep(3)
+        result = json.loads(remote(path, role, query))
+    require(result["state"] == "accepted" and result["identity"] == ident, "native result hold or identity mismatch")
+    receipt = path / (fingerprint(ident) + ".json")
+    raw = json.dumps(result, sort_keys=True).encode()
+    if receipt.exists():
+        require(receipt.read_bytes() == raw, "replica receipt collision")
+    else:
+        write(receipt, raw)
+    note(path, {"phase": mode, "work_id": work, "candidate": index, "state": "accepted", "seconds": result["finished"] - result["started"]})
+    return result["result"]
+
+
+def worker(path):
+    approval = json.loads((path / "approval.json").read_bytes())
+    require(fingerprint(approval) == path.name and int(time.time()) < approval["expires"], "approval identity or expiry")
+    plan_raw = (path / "plan.json").read_bytes()
+    require(hashlib.sha256(plan_raw).hexdigest() == approval["plan_sha"], "plan drift")
+    with (BASE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        clean = False
+        complete = False
+        try:
+            bundle = json.dumps({"approval": approval, "plan": plan_raw.decode()}).encode()
+            for role in HOSTS:
+                remote(path, role, cmd(path, approval, "prepare"), bundle)
+            # Secret travels only through authenticated SSH memory; no persistent controller copy.
+            reader = remote(path, "pve", cmd(path, approval, "reader-export"))
+            remote(path, "pbs", cmd(path, approval, "reader-stage"), reader)
+            del reader
+            rows = {r["work_id"]: r for r in json.loads(plan_raw)["queue"]}
+            for work in approval["work_ids"]:
+                if (path / "pause").exists():
+                    note(path, {"state": "paused"})
+                    clean = True
+                    return
+                require(int(time.time()) < approval["expires"], "approval expired")
+                row = rows[work]
+                source = job(path, approval, "pve", work, "census")
+                receipt = remote(path, "pve", cmd(path, approval, "source-export", "--work-id", work))
+                received = remote(path, "pbs", cmd(path, approval, "source-stage", "--work-id", work), receipt).decode().strip()
+                require(received == hashlib.sha256(receipt).hexdigest(), "source transfer checksum")
+                del receipt
+                matched = False
+                for index, _ in enumerate(row["candidates"]):
+                    restored = job(path, approval, "pbs", work, "qualify", index)
+                    require(restored["match"] == (restored["restored"] == source["source"]), "comparison disagreement")
+                    if restored["match"]:
+                        matched = True
+                        break
+                require(work != CANARY or matched, "PBS canary mismatch; no subsequent rows")
+                if not matched:
+                    admission = job(path, approval, "pbs", work, "admission")
+                    note(path, {"work_id": work, "state": "admission_preview", "fits": admission["fits_at_observation"], "bound_bytes": admission["bound_bytes"]})
+                else:
+                    note(path, {"work_id": work, "state": "historical_byte_match"})
+            note(path, {"state": "complete", "release_authorized": False})
+            clean = True
+            complete = True
+        except Exception as exc:
+            # No subprocess output or arbitrary credential material.
+            note(path, {"state": "hold", "reason": type(exc).__name__})
+            raise
+        finally:
+            try:
+                remote(path, "pbs", cmd(path, approval, "reader-clean"))
+            except Exception:
+                note(path, {"state": "credential_cleanup_hold", "reason": "unresolved step or SSH loss; reader remains only in PBS /run"})
+                if clean:
+                    raise
+            if clean:
+                for role, host in HOSTS.items():
+                    subprocess.run([*ssh_base(path, role), "-O", "exit", "root@" + host], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if complete:
+            write(path / "complete", b"complete\n")
+
+
+def main():
+    os.umask(0o077)
+    require(socket.gethostname() == "home-phy-srv-deb-gitops-controller-01" and pwd.getpwuid(os.getuid()).pw_name == "runner", "R5C runner required")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("run", "resume", "status", "pause", "worker"))
+    parser.add_argument("run_id", nargs="?")
+    args = parser.parse_args()
+    BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    require(BASE.resolve() == BASE and BASE.stat().st_uid == os.getuid() and not BASE.stat().st_mode & 0o077, "controller state path")
+    if args.action == "run":
+        require(not args.run_id, "unexpected run id")
+        run(["sudo", "-v"])
+        for old in BASE.iterdir():
+            if old.is_dir() and re.fullmatch(r"[a-f0-9]{64}", old.name):
+                require((old / "complete").exists(), "unfinished wave: resume or inspect existing run")
+        release = release_path()
+        raw = run(["sudo", "-u", "quietmesh-mcp", "--", "/bin/bash", "-c", 'cd "$1" && exec .venv/bin/python -B -m ops.export_recovery_plan /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations', "_", str(release)], stdout=subprocess.PIPE).stdout
+        plan = json.loads(raw)
+        scope = json.loads(run(["sudo", "-u", "quietmesh-mcp", "cat", str(release / "config/recovery-compare02.json")], stdout=subprocess.PIPE).stdout)
+        require(plan["ok"] and plan["inventory_complete"] and plan["plan_id"] == scope["plan_id"] and plan["release_authorized"] is False, "plan drift")
+        rows = {row["work_id"]: row for row in plan["queue"]}
+        ids = [r["work_id"] for r in scope["rows"]]
+        require(len(ids) == len(set(ids)) == 17 and ids[0] == CANARY and all(rows[i]["pool"] == "vmdata-bulk" and rows[i]["state"] == "compare_or_census_required" for i in ids), "scope")
+        print("COMPARE02 exact 17 bulk rows, first canary then serial reads; no capture or release.")
+        for i in ids:
+            print(rows[i]["volume"], rows[i]["logical_bytes"], i[:12])
+        require(input("Type COMPARE02 to approve this exact plan (no competing jobs): ") == "COMPARE02", "not approved")
+        approval = {"schema": 1, "profile": PROFILE, "plan_sha": hashlib.sha256(raw).hexdigest(), "release": release.name, "work_ids": ids, "expires": int(time.time()) + 82800, "nonce": secrets.token_hex(16)}
+        path = BASE / fingerprint(approval)
+        path.mkdir(mode=0o700)
+        write(path / "plan.json", raw)
+        write(path / "approval.json", json.dumps(approval, sort_keys=True).encode())
+        shutil.copyfile(__file__, path / "runner.py")
+    else:
+        require(args.run_id and re.fullmatch(r"[a-f0-9]{64}", args.run_id), "exact run id required")
+        path = BASE / args.run_id
+        require(path.is_dir() and path.resolve() == path, "unknown run")
+        if args.action == "status":
+            print((path / "events.jsonl").read_text() if (path / "events.jsonl").exists() else "Not launched")
+            return
+        if args.action == "pause":
+            (path / "pause").touch()
+            print("Pause requested after current item; no force-stop")
+            return
+        if args.action == "worker":
+            worker(path)
+            return
+        require(not (path / "complete").exists(), "already complete")
+        unit = "quietmesh-compare02-" + path.name[:32]
+        active = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False)
+        require(active.returncode != 0, "wave already active")
+        (path / "pause").unlink(missing_ok=True)
+        run(["sudo", "-v"])
+    connect(path)
+    unit = "quietmesh-compare02-" + path.name[:32]
+    run(["sudo", "systemd-run", "--unit", unit, "--uid=runner", "--gid=runner", "--property=UMask=0077", "--collect", "/usr/bin/python3", str(path / "runner.py"), "worker", path.name])
+    print("Run ID:", path.name)
+    print("Monitor: sudo journalctl -fu " + unit)
+
+
+if __name__ == "__main__":
+    main()

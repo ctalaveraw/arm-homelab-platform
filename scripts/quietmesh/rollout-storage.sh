@@ -38,7 +38,15 @@ if sudo test -f "$release/ops/recovery_operator.py"; then
         operator_files+=("$item")
     done
 fi
-(cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm configure-pbs-audit "${operator_files[@]}" > SHA256SUMS)
+wave_files=()
+if sudo test -f "$release/ops/recovery_wave.py"; then
+    # shellcheck disable=SC2024
+    sudo -u quietmesh-mcp cat "$release/ops/recovery_wave.py" >"$work/recovery_wave.py"
+    # shellcheck disable=SC2024
+    sudo -u quietmesh-mcp cat "$release/config/recovery-compare02.json" >"$work/recovery-compare02.json"
+    wave_files=(recovery_wave.py recovery-compare02.json)
+fi
+(cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm configure-pbs-audit "${operator_files[@]}" "${wave_files[@]}" > SHA256SUMS)
 source_digest=$(sha256sum "$work/host_observe.py" | cut -d' ' -f1)
 # Preserve the previous controller unit/helper for activation rollback.
 rollback=$(sudo mktemp -d /root/quietmesh-rollout.XXXXXXXX)
@@ -74,11 +82,14 @@ for role in pve pbs; do
     # shellcheck disable=SC2029
     ssh "${ssh_options[@]}" "root@$host" "umask 077; mkdir -p '$remote'; test ! -L '$remote'"
     transfer=("$work/host_observe.py" "$work/upgrade-host-observer" "$work/enable-host-observer-lvm" "$work/configure-pbs-audit" "$work/SHA256SUMS")
-    for item in "${operator_files[@]}"; do transfer+=("$work/$item"); done
+    for item in "${operator_files[@]}" "${wave_files[@]}"; do transfer+=("$work/$item"); done
     scp "${ssh_options[@]}" "${transfer[@]}" "root@$host:$remote/"
     stage_operator=
     if (( ${#operator_files[@]} )); then
         stage_operator=" && test ! -L ops && install -d -m 0700 ops && install -m 0600 host_observe.py recovery_operator.py recovery_engine.py ops/ && cmp recovery_operator.py ops/recovery_operator.py && cmp recovery_engine.py ops/recovery_engine.py && cmp host_observe.py ops/host_observe.py && python3 -B -m ops.recovery_operator --help >/dev/null && echo 'PASS operator runner staged (not executed)'"
+    fi
+    if (( ${#wave_files[@]} )); then
+        stage_operator+=" && chmod 0600 recovery-compare02.json && install -m 0600 recovery_wave.py ops/ && cmp recovery_wave.py ops/recovery_wave.py && python3 -B -m ops.recovery_wave --help >/dev/null && echo 'PASS COMPARE02 wave runner staged (not executed)'"
     fi
     if [[ $role == pbs ]]; then
         ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash configure-pbs-audit --provision-vault-audit"
