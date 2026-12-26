@@ -19,6 +19,7 @@ from pathlib import Path
 # module installed alongside this root-owned script, never the working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notification_core as core
+import notification_receipts as receipts
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
@@ -611,6 +612,44 @@ def test_event(current):
     }
 
 
+def receipt_test_batch(current):
+    """Synthetic normalized receipt; never reads or claims recovery evidence."""
+    instant = dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat()
+    identifier = str(uuid.uuid4())
+    return {"schema": receipts.SCHEMA, "receipts": [{
+        "receipt_id": identifier, "operation_id": "notification-receipt-self-test",
+        "correlation_id": identifier, "source": "quietmesh.notification-test",
+        "subject": "delivery", "service": "QuietMesh receipt test",
+        "type": "notification.receipt_self_test", "outcome": "accepted",
+        "postcondition": "not_applicable", "verification": "reported", "severity": "info",
+        "summary": "Synthetic receipt bridge test only. No recovery operation completed.",
+        "details": [], "action": None, "occurred_at": instant,
+        "observed_at": instant, "emitted_at": instant,
+        "evidence": [{"source": "quietmesh.notification-test", "reference": "explicit synthetic test"}],
+    }]}
+
+
+def enqueue_receipts(batch, since, profile, current):
+    require_state_mount()
+    os.umask(0o077)
+    return receipts.admit(EVENTS, batch, current, since, profile)
+
+
+def receipt_self_test(profile):
+    current = now()
+    batch = receipt_test_batch(current)
+    since = batch["receipts"][0]["occurred_at"]
+    first = enqueue_receipts(batch, since, profile, current)
+    replay = enqueue_receipts(batch, since, profile, current)
+    if first != {"created": 1, "duplicates": 0, "historical_skipped": 0} or replay != {
+        "created": 0, "duplicates": 1, "historical_skipped": 0
+    }:
+        raise ValueError("unexpected synthetic receipt admission/replay")
+    print("Receipt bridge synthetic first admission:", json.dumps(first, sort_keys=True))
+    print("Receipt bridge synthetic replay:", json.dumps(replay, sort_keys=True))
+
+
+
 def sender(profile="concise", policy="normal"):
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
@@ -633,6 +672,24 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
             sample()
+        elif len(sys.argv) in (2, 3) and sys.argv[1] == "enqueue-receipt-test":
+            receipt_self_test(sys.argv[2] if len(sys.argv) == 3 else "concise")
+        elif len(sys.argv) in (3, 4) and sys.argv[1] in ("preview-receipts", "enqueue-receipts"):
+            batch = receipts.load_batch(sys.stdin.buffer.read(receipts.MAX_BATCH_BYTES + 1))
+            current = now()
+            since = sys.argv[2]
+            if sys.argv[1] == "preview-receipts":
+                if len(sys.argv) != 3:
+                    raise ValueError("preview does not accept a profile")
+                events, skipped = receipts.prepare(batch, current, since)
+                counts = {}
+                for event in events:
+                    counts[event["state"]] = counts.get(event["state"], 0) + 1
+                print(json.dumps({"eligible": len(events), "historical_skipped": skipped,
+                                  "states": counts}, sort_keys=True))
+            else:
+                profile = sys.argv[3] if len(sys.argv) == 4 else "concise"
+                print(json.dumps(enqueue_receipts(batch, since, profile, current), sort_keys=True))
         elif len(sys.argv) == 3 and sys.argv[1] == "retry":
             require_state_mount()
             core.retry_exhausted(EVENTS, sys.argv[2], now())
@@ -660,6 +717,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

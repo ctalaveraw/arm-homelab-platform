@@ -304,3 +304,85 @@ timer activation stays unchanged. The SQLite ledger is created only when
 an explicit event is admitted. Do not remove it when troubleshooting or
 rolling back; older versions cannot dispatch that ledger, so retain it
 and resume with the new sender later.
+
+## Receipt bridge — normalized admission and replay
+
+This increment prepares the notification side of the terminal receipt
+handoff without defining or replacing any upstream workflow/MCP contract.
+The [normalized receipt batch v1](../schemas/notification-receipt-batch-v1.json)
+is a local adapter boundary. An authorized caller must independently validate
+and redact the upstream receipt, then normalize it. No new source reader,
+network endpoint, service permission, background producer or automatic
+historical replay is enabled.
+
+`notification_receipts.py` maps an immutable producer receipt to a v2 urgent
+event, with a deterministic UUID derived from the producer source and receipt
+ID, not poll time, provider, or operation name. Corrections must be new
+receipt identities; replaying changed content under an existing identity
+fails closed. Distinct receipts for one operation are distinct events.
+Occurrence, observation and emission times must remain stable on replay.
+Receipt identity and evidence references are not cryptographic authentication
+or proof of truth; the upstream trusted adapter owns those checks.
+
+| Normalized outcome | Required postcondition | Notification |
+| --- | --- | --- |
+| accepted | verified or explicitly not applicable | Terminal accepted; reported vs independently verified preserved |
+| accepted | unknown or failed | Actionable hold, **not** completed |
+| failed | any explicit state | Failure, review evidence before retry |
+| held or uncertain | any explicit state | Hold, with explicit uncertainty where applicable |
+| action_required | any explicit state | Operator action, with instructions from producer |
+
+Postcondition is generic (e.g. credential cleanup, temporary resource
+release, artifact verification); a source-specific adapter decides which
+proof is required. Never map absent proof to not applicable. Recovery may
+require multiple independent conditions; only map to verified when **all**
+required checks hold. A failure or hold is not permission to retry, release
+resources, or run recovery. A reported accepted outcome is not independently
+verified; those are separate facts. A receipt with uncertain outcome must
+not be converted to accepted from an exit status or aggregate counter.
+
+Batch admission is atomic: at most 32 receipts and 128 KiB normalized JSON.
+The complete batch is validated before any queue write; capacity exhaustion
+or conflicting ID rolls back all new rows. Exact replay after restart is
+deduplicated by the existing durable ledger; prior accepted and exhausted
+records remain intact. Empty eligible batches do not initialize the ledger.
+This keeps the source cursor separate: a future source adapter must commit
+its own cursor only after successful batch admission, and re-read a page
+on interruption. No source retention or cursor advancement is implemented
+by this bridge. It does not detect upstream gaps independently.
+
+The caller supplies a fixed occurrence-time activation cutoff (RFC3339 UTC
+or explicit offset) to exclude pre-activation events. It is **not** a
+sliding freshness window: receipts arriving late for operations after
+activation are still eligible. Explicit `--allow-historical` is the only
+way to admit older receipts, only after authorized review. Cutoff filtering
+never changes already admitted pending or accepted events.
+
+Preview counts without creating state, accessing credentials or sending:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py preview-receipts 2026-01-01T00:00:00Z < normalized-batch.json
+
+Use your actual fixed activation time, not the example. Authorized local
+producer admission, in the isolated sender identity:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py enqueue-receipts 2026-01-01T00:00:00Z concise < normalized-batch.json
+
+The admission command performs no delivery; the existing sender timer owns
+network I/O. A future automatic producer must not be granted the sender
+identity just to use this CLI: scope access through a separately reviewed
+local trust boundary. These commands are for explicitly authorized
+projections, not general untrusted input or a recovery action API.
+
+After merging and applying the same notification playbook, the synthetic
+receipt acceptance test exercises both first admission and exact replay:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-receipt
+
+Expect first admission created=1, duplicates=0; replay created=0,
+duplicates=1; a single clearly synthetic phone notification titled
+"QuietMesh receipt test · Operation accepted". Higher-priority existing
+events may be sent first; the timer continues delivery. No actual workflow
+receipt is made up or replayed. Existing v2 ledger/table, retry semantics,
+v1 status and Gotify configuration are unchanged. The forthcoming source
+contract, automatic producer, durable source cursor, and live operational
+terminal receipt are separately gated.
