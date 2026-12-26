@@ -19,6 +19,7 @@ from pathlib import Path
 # module installed alongside this root-owned script, never the working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notification_core as core
+import notification_journal_audit as journal_audit
 import notification_policy as cadence
 import notification_receipts as receipts
 import notification_source as sources
@@ -160,6 +161,30 @@ async def query():
         return result.structuredContent
 
 
+async def query_terminal_journal():
+    """Explicit diagnostic only; no sample, queue or cursor writes."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    params = StdioServerParameters(
+        command="/usr/local/sbin/quietmesh-unified-stdio", args=[]
+    )
+    async with (
+        asyncio.timeout(90),
+        stdio_client(params, errlog=sys.stderr) as streams,
+        ClientSession(*streams) as session,
+    ):
+        await session.initialize()
+
+        async def fetch(after):
+            result = await session.call_tool("recovery_workplan", {"view": "terminal_journal", "offset": after})
+            if result.isError:
+                raise journal_audit.AuditHold("terminal journal view unavailable")
+            return result.structuredContent
+
+        return await journal_audit.audit_pages(fetch)
+
+
 def now():
     return dt.datetime.now(dt.timezone.utc).timestamp()
 
@@ -189,6 +214,8 @@ def safe_failure(exc):
         return "operation timed out"
     if isinstance(exc, OSError):
         return f"I/O failure (errno={exc.errno})" if type(exc.errno) is int else "I/O failure"
+    if isinstance(exc, journal_audit.AuditHold):
+        return "terminal journal unavailable, inconsistent or not in the read-only contract"
     if isinstance(exc, core.EventConflict):
         return "explicit event ID conflicts with recorded content"
     if isinstance(exc, core.LedgerFull):
@@ -749,6 +776,10 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
             sample()
+        elif sys.argv[1:] == ["journal-self-test"]:
+            journal_audit.self_test()
+        elif sys.argv[1:] == ["journal-audit"]:
+            print(json.dumps(asyncio.run(query_terminal_journal()), indent=2))
         elif sys.argv[1:] == ["policy-self-test"]:
             cadence.self_test()
         elif sys.argv[1:] == ["source-self-test"]:
@@ -798,6 +829,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
