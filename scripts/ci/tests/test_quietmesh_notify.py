@@ -60,14 +60,15 @@ class NotifyTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 notify.reconcile(state, sample, NOW, lambda _: (_ for _ in ()).throw(OSError()))
             self.assertIsNotNone(notify.read_json(state)["pending"])
-            notify.reconcile(state, sample, NOW, sent.append)
+            self.assertFalse(notify.reconcile(state, sample, NOW + 59, sent.append))
+            notify.reconcile(state, sample, NOW + 60, sent.append)
             self.assertEqual(len(sent), 1)
-            self.assertFalse(notify.reconcile(state, sample, NOW, sent.append))
+            self.assertFalse(notify.reconcile(state, sample, NOW + 60, sent.append))
             next_data = copy.deepcopy(data)
             next_data["phases"]["census_required"] = 0
             next_data["phases"]["capture_admission_required"] = 22
             notify.write_json(sample, next_data, 0o640)
-            self.assertTrue(notify.reconcile(state, sample, NOW, sent.append))
+            self.assertTrue(notify.reconcile(state, sample, NOW + 61, sent.append))
             self.assertIn("Census needed: 0", sent[-1]["message"])
             self.assertIn("No capture or release authorized", sent[-1]["message"])
             self.assertTrue(notify.reconcile(state, sample, NOW + 301, sent.append))
@@ -130,7 +131,7 @@ class NotifyTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 notify.reconcile(state, sample, NOW, lambda _: (_ for _ in ()).throw(OSError()), policy="debug")
             pending = notify.read_json(state)["pending"]["payload"]
-            notify.reconcile(state, sample, NOW, sent.append, "verbose")
+            notify.reconcile(state, sample, NOW + 60, sent.append, "verbose")
             self.assertEqual(sent[-1], pending)
             self.assertEqual(len(sent), 2)
 

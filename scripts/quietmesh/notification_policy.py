@@ -9,6 +9,7 @@ import math
 
 POLICIES = ("normal", "quiet", "debug")
 DEFAULT_MINUTES = 15
+MAX_STATUS_ATTEMPTS = 6
 
 
 def interval_seconds(minutes):
@@ -49,6 +50,33 @@ def pending_decision(important, stale, superseded, policy):
     return "retry_pending"
 
 
+def retry_metadata(pending):
+    """Legacy pending entries start at zero; malformed new state fails closed."""
+    attempts = pending.get("attempts", 0)
+    next_at = pending.get("next_at", 0)
+    if (type(attempts) is not int or not 0 <= attempts <= MAX_STATUS_ATTEMPTS
+            or type(next_at) not in (int, float) or not math.isfinite(next_at) or next_at < 0):
+        raise ValueError("invalid sampled retry metadata")
+    if ("attempts" in pending) != ("next_at" in pending):
+        raise ValueError("incomplete sampled retry metadata")
+    return attempts, next_at
+
+
+def retry_decision(pending, current):
+    attempts, next_at = retry_metadata(pending)
+    if attempts >= MAX_STATUS_ATTEMPTS:
+        return "exhausted"
+    return "waiting" if current < next_at else "ready"
+
+
+def record_attempt(pending, current):
+    """Persist the returned metadata before attempting provider I/O."""
+    if retry_decision(pending, current) != "ready":
+        raise ValueError("sampled retry not eligible")
+    attempts = retry_metadata(pending)[0] + 1
+    return {"attempts": attempts, "next_at": current + min(900, 60 * 2 ** (attempts - 1))}
+
+
 def self_test():
     """Deterministic offline policy fixture; no files or provider calls."""
     assert decision(True, False, 1799, 0, "normal", 30) == "routine_suppressed"
@@ -57,4 +85,8 @@ def self_test():
     assert pending_decision(False, False, True, "normal") == "discard_superseded"
     assert pending_decision(False, False, False, "quiet") == "discard_quiet"
     assert pending_decision(True, True, True, "quiet") == "retry_pending"
+    pending = record_attempt({}, 100)
+    if retry_decision(pending, 159) != "waiting" or retry_decision(pending, 160) != "ready":
+        raise ValueError("sampled retry fixture failed")
     print("PASS isolated cadence and pending policy fixture; no delivery attempted")
+    print("PASS sampled retry boundary fixture; no delivery attempted")

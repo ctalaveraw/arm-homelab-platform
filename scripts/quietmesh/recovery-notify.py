@@ -484,6 +484,20 @@ def pending_status_decision(pending, last, current, value, policy):
     return cadence.pending_decision(important, stale, superseded, policy)
 
 
+def attempt_status(state_path, state, current, send):
+    """Precommit attempt budget; a lost acknowledgement is not acceptance."""
+    pending = state["pending"]
+    pending.update(cadence.record_attempt(pending, current))
+    write_json(state_path, state, 0o600)
+    payload = pending.get("payload")
+    if payload is None:
+        payload = {"title": "QuietMesh recovery", "message": pending["message"], "priority": 5}
+    send(payload)
+    accepted = {"last": pending["value"], "pending": None, "last_sent_at": current}
+    write_json(state_path, accepted, 0o600)
+    return accepted
+
+
 def reconcile(state_path, sample_path, current, send, profile="concise", policy="normal",
               minutes=cadence.DEFAULT_MINUTES):
     cadence.interval_seconds(minutes)
@@ -497,34 +511,53 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
         state = {"last": None, "pending": None}
     delivered = False
     data, value = read_effective(sample_path, current)
-    if (state["pending"] is not None
-            and pending_status_decision(state["pending"], state["last"], current, value, policy) != "retry_pending"):
-        # Don't advance last-delivered state for an unsent observation.
-        state["pending"] = None
-        write_json(state_path, state, 0o600)
-    if state["pending"] is not None:
-        pending = state["pending"]
-        # Upgrade compatibility: retry the existing payload exactly once per attempt.
-        payload = pending.get("payload")
-        if payload is None:
-            payload = {"title": "QuietMesh recovery", "message": pending["message"], "priority": 5}
-        send(payload)
-        state = {"last": state["pending"]["value"], "pending": None, "last_sent_at": current}
-        delivered = True
-        write_json(state_path, state, 0o600)
+    carry = {}
+    discarded = False
+    pending = state["pending"]
+    if pending is not None:
+        disposition = pending_status_decision(pending, state["last"], current, value, policy)
+        retry = cadence.retry_decision(pending, current)
+        if retry == "exhausted":
+            # Preserve the failed observation as a suppression fence, not a
+            # delivered baseline. The final attempt may have been ambiguous.
+            state["exhausted"] = {"value": pending["value"], "attempts": cadence.MAX_STATUS_ATTEMPTS}
+            state["pending"] = None
+            write_json(state_path, state, 0o600)
+        elif disposition != "retry_pending":
+            # A replacement routine observation inherits the attempt budget
+            # rather than bypassing provider backoff on every sample change.
+            if not important_transition(value, state["last"]):
+                attempts, next_at = cadence.retry_metadata(pending)
+                carry = {"attempts": attempts, "next_at": next_at}
+            state["pending"] = None
+            discarded = True
+        elif retry == "waiting":
+            return False
+        else:
+            state = attempt_status(state_path, state, current, send)
+            delivered = True
+    exhausted = state.get("exhausted")
+    if exhausted is not None and not meaningful_change(value, exhausted["value"]):
+        if discarded:
+            write_json(state_path, state, 0o600)
+        return delivered
     important = important_transition(value, state["last"])
     if not should_notify(meaningful_change(value, state["last"]) or important, important,
                          current, state.get("last_sent_at"), policy, minutes):
+        if discarded:
+            write_json(state_path, state, 0o600)
         return delivered
     event = notification_event(value, data, state["last"], current)
     payload = render_event(event, profile)
     state["pending"] = {
         "value": value, "event": event, "payload": payload,
         "message": payload["message"],  # Older senders can still drain the outbox.
+        **carry,
     }
     write_json(state_path, state, 0o600)
-    send(payload)
-    write_json(state_path, {"last": value, "pending": None, "last_sent_at": current}, 0o600)
+    if cadence.retry_decision(state["pending"], current) == "waiting":
+        return delivered
+    attempt_status(state_path, state, current, send)
     return True
 
 
@@ -568,9 +601,22 @@ def diagnose(state_path, sample_path, event_path, current, policy="normal", minu
         if pending is not None else None
     )
     report["status_pending_decision"] = pending_decision
+    retry = cadence.retry_decision(pending, current) if pending is not None else None
+    exhausted = state.get("exhausted")
+    report["status_retry_state"] = retry
+    report["status_retry_attempts"] = cadence.retry_metadata(pending)[0] if pending is not None else 0
+    report["status_exhausted"] = exhausted is not None or retry == "exhausted"
+    blocked = (
+        retry == "exhausted" and not meaningful_change(value, pending["value"])
+        or exhausted is not None and not meaningful_change(value, exhausted["value"])
+    )
+    candidate = cadence.decision(changed, important, current, age, policy, minutes)
     report["status_decision"] = (
-        "retry_pending" if pending_decision == "retry_pending"
-        else cadence.decision(changed, important, current, age, policy, minutes)
+        "retry_waiting" if pending_decision == "retry_pending" and retry == "waiting" else
+        "retry_pending" if pending_decision == "retry_pending" and retry == "ready" else
+        "status_exhausted" if blocked else
+        "retry_waiting" if retry == "waiting" and candidate == "routine_eligible" else
+        candidate
     )
     return report
 
@@ -696,7 +742,7 @@ def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES):
         print("Explicit notification: provider accepted")
         return
     changed = reconcile(STATE, SAMPLE, current, post, profile, policy, minutes)
-    print("Recovery notification:", "delivered" if changed else "unchanged")
+    print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
 
 
 if __name__ == "__main__":

@@ -225,6 +225,38 @@ normal/concise combination is recommended for overnight recovery. Persist
 non-default choices in operator deployment variables; rerunning without them
 restores defaults. Gotify priority is independent of cadence.
 
+### Sampled-status retry and outage behavior
+
+Sampled status uses a separate bounded retry slot, not the explicit terminal
+ledger. Each attempt is durably recorded before transport, with a maximum
+of six attempts and delays of 60, 120, 240, 480, then 900 seconds (capped).
+An eligible replacement routine observation inherits the pending budget and
+backoff; normal coalescing and quiet suppression still apply. An important
+new observation replacing a routine one can start a new retry episode.
+Fresh, identical routine or important retries preserve the original payload.
+
+Provider acceptance is not proof of phone receipt. If the provider accepted
+a request but the reply or local acceptance commit was lost, a retry may
+deliver a duplicate. The transport is retry-based, at-least-once in intent
+within a bounded budget, not exactly-once or guaranteed successful delivery.
+A failed precommit never sends; an ambiguous attempt never advances the
+last-delivered baseline. After six attempts the unchanged exhausted
+observation is suppressed and reported as exhausted; a meaningfully new
+eligible observation can start a new episode. The sampled status is not an
+append-only event history, and there is no automatic reset/replay of an
+unchanged exhausted sample. Explicit terminal event exhaustion/retry is
+independently managed by its durable ledger. A stale observer is a monitoring
+availability alert, not a failed operation.
+
+The existing private status JSON gains optional attempt and exhaustion
+metadata; legacy pending entries begin at zero attempts, without deleting
+or rewriting the explicit event ledger. The last provider-accepted status
+remains untouched by a failed attempt. Roll back only to a version aware of
+retry metadata or understand that older versions ignore the bounded retry
+fence. Read-only diagnostics expose retry state, attempts and exhaustion,
+without payloads or credentials. The existing `--test-policy` acceptance
+fixture also checks the retry boundary, offline.
+
 ## Explicit urgent events (v2) — independent of sampled status
 
 The [notification v2 schema](../schemas/notification-event-v2.json) is an
