@@ -10,6 +10,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -184,11 +185,88 @@ def worker(path):
             write(path / "complete", b"complete\n")
 
 
+
+def private_read(path, limit):
+    """Read a bounded controller-owned regular file, never follow symlinks."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                and not meta.st_mode & 0o077 and meta.st_nlink == 1
+                and meta.st_size <= limit, "invalid status file")
+        raw = stream.read(limit + 1)
+        require(len(raw) <= limit, "status file exceeds limit")
+        return raw
+
+
+def status_summary(path, unit_state):
+    """Controller status only; no SSH, sudo, credentials, or execution."""
+    approval = json.loads(private_read(path / "approval.json", 65536))
+    require(fingerprint(approval) == path.name and approval["profile"] == PROFILE,
+            "approval identity")
+    ids = approval["work_ids"]
+    require(len(ids) == len(set(ids)) == 17
+            and all(re.fullmatch(r"[a-f0-9]{64}", i) for i in ids), "approval scope")
+    raw = private_read(path / "events.jsonl", 2**20) if (path / "events.jsonl").exists() else b""
+    # A concurrent append may leave a partial last line. Do not accept it.
+    partial = bool(raw and not raw.endswith(b"\n"))
+    lines = raw.splitlines()
+    if partial:
+        lines.pop()
+    events = [json.loads(line) for line in lines]
+    dispositions = {}
+    complete_event = None
+    cleanup_hold = False
+    terminal = "not_started"
+    for event in events:
+        state = event["state"]
+        work = event.get("work_id")
+        if work is not None:
+            require(work in ids, "event scope")
+        if state in ("historical_byte_match", "admission_preview"):
+            require(work in ids, "disposition scope")
+            if work in dispositions:
+                require(dispositions[work] == state, "conflicting disposition")
+            dispositions[work] = state
+        elif state == "complete":
+            require(event.get("release_authorized") is False, "complete event authority")
+            complete_event = event
+            cleanup_hold = False
+        elif state == "credential_cleanup_hold":
+            cleanup_hold = True
+        terminal = state
+    marker = False
+    if (path / "complete").exists():
+        marker = private_read(path / "complete", 64) == b"complete\n"
+        require(marker, "invalid completion marker")
+    accepted = (marker and complete_event is not None and not cleanup_hold
+                and terminal == "complete" and not partial and set(dispositions) == set(ids))
+    active = unit_state in ("active", "activating", "deactivating")
+    controller_complete = accepted and unit_state == "inactive"
+    state = ("complete" if controller_complete else "cleanup_hold" if cleanup_hold
+             else "in_progress" if active else "paused" if terminal == "paused"
+             else "hold_or_unconfirmed" if events or marker else "not_started")
+    return {
+        "run_id": path.name,
+        "profile": PROFILE,
+        "unit_state": unit_state,
+        "state": state,
+        "scope": len(ids),
+        "historical_byte_matches": sum(v == "historical_byte_match" for v in dispositions.values()),
+        "admission_previews": sum(v == "admission_preview" for v in dispositions.values()),
+        "remaining": len(ids) - len(dispositions),
+        "completion_marker": marker,
+        "controller_recorded_cleanup": controller_complete,
+        "journal_partial": partial,
+        "release_authorized": False,
+    }
+
+
 def main():
     os.umask(0o077)
     require(socket.gethostname() == "home-phy-srv-deb-gitops-controller-01" and pwd.getpwuid(os.getuid()).pw_name == "runner", "R5C runner required")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "resume", "status", "pause", "worker"))
+    parser.add_argument("action", choices=("run", "resume", "status", "summary", "pause", "worker"))
     parser.add_argument("run_id", nargs="?")
     args = parser.parse_args()
     BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -221,6 +299,13 @@ def main():
         require(args.run_id and re.fullmatch(r"[a-f0-9]{64}", args.run_id), "exact run id required")
         path = BASE / args.run_id
         require(path.is_dir() and path.resolve() == path, "unknown run")
+        if args.action == "summary":
+            unit = "quietmesh-compare02-" + path.name[:32]
+            observed = subprocess.run(["systemctl", "show", unit, "-p", "ActiveState", "--value"],
+                                      check=False, capture_output=True, text=True)
+            state = observed.stdout.strip() if observed.returncode == 0 else "unavailable"
+            print(json.dumps(status_summary(path, state), sort_keys=True))
+            return
         if args.action == "status":
             print((path / "events.jsonl").read_text() if (path / "events.jsonl").exists() else "Not launched")
             return
