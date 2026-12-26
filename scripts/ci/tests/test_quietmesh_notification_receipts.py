@@ -170,7 +170,7 @@ class ReceiptBridgeTests(unittest.TestCase):
         batch["receipts"][0]["summary"] = "DO_NOT_PRINT"
         result = subprocess.run(
             [sys.executable, "-IB", str(SCRIPT), "preview-receipts", "--allow-historical"],
-            input=json.dumps(batch), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            input=json.dumps(batch), text=True, capture_output=True,
             check=True, timeout=10,
         )
         self.assertEqual(json.loads(result.stdout), {"eligible": 1, "historical_skipped": 0,
