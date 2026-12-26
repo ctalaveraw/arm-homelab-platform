@@ -14,6 +14,7 @@ import uuid
 SCHEMA = "quietmesh.notification.v2"
 MAX_EVENT_BYTES = 16384
 MAX_EVENTS = 4096
+MAX_BATCH_EVENTS = 32
 MAX_ATTEMPTS = 6
 
 
@@ -171,30 +172,51 @@ def connect(path):
     return db
 
 
-def enqueue(path, event, current, profile="concise"):
-    """Idempotent by caller-supplied event ID; conflicts fail closed."""
-    canonical = validate(event)
-    if profile not in PROFILES or not math.isfinite(current):
-        raise ValueError("invalid queue configuration")
-    if event_time(event["emitted_at"]) > current + 5:
-        raise ValueError("event emission in the future")
+def enqueue_batch(path, events, current, profile="concise"):
+    """Validate before writing; atomically admit the bounded batch or none.
+
+    Replaying exact IDs is harmless. A conflicting ID or full ledger rolls
+    back all new rows in this transaction, including earlier valid rows.
+    """
+    if (not isinstance(events, list) or len(events) > MAX_BATCH_EVENTS
+            or profile not in PROFILES or not math.isfinite(current)):
+        raise ValueError("invalid queue batch")
+    prepared = []
+    for event in events:
+        canonical = validate(event)
+        if event_time(event["emitted_at"]) > current + 5:
+            raise ValueError("event emission in the future")
+        prepared.append((event, canonical))
+    result = {"created": 0, "duplicates": 0}
+    if not prepared:
+        return result
     db = connect(path)
     try:
         db.execute("BEGIN IMMEDIATE")
-        existing = db.execute("SELECT event FROM events WHERE id=?", (event["event_id"],)).fetchone()
-        if existing:
-            if existing[0] != canonical:
-                raise EventConflict("event ID conflict")
-            db.commit()
-            return False
-        if db.execute("SELECT count(*) FROM events").fetchone()[0] >= MAX_EVENTS:
-            raise LedgerFull("event ledger full")
-        db.execute("INSERT INTO events VALUES (?,?,?,'pending',0,?,?,NULL,?)",
-                   (event["event_id"], canonical, profile, current, current, SEVERITIES.index(event["severity"])))
+        total = db.execute("SELECT count(*) FROM events").fetchone()[0]
+        for event, canonical in prepared:
+            existing = db.execute("SELECT event FROM events WHERE id=?", (event["event_id"],)).fetchone()
+            if existing:
+                if existing[0] != canonical:
+                    raise EventConflict("event ID conflict")
+                result["duplicates"] += 1
+                continue
+            if total >= MAX_EVENTS:
+                raise LedgerFull("event ledger full")
+            db.execute("INSERT INTO events VALUES (?,?,?,'pending',0,?,?,NULL,?)",
+                       (event["event_id"], canonical, profile, current, current,
+                        SEVERITIES.index(event["severity"])))
+            total += 1
+            result["created"] += 1
         db.commit()
-        return True
+        return result
     finally:
         db.close()
+
+
+def enqueue(path, event, current, profile="concise"):
+    """Compatibility API: idempotent single-event admission."""
+    return enqueue_batch(path, [event], current, profile)["created"] == 1
 
 
 def dispatch_one(path, current, send):

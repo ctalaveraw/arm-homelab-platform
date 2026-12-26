@@ -3,8 +3,8 @@
 set -euo pipefail
 
 mode=${1:---read-only}
-if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery ) ]]; then
-    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery]" >&2
+if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt]" >&2
     exit 2
 fi
 expected=home-phy-srv-deb-gitops-controller-01
@@ -22,7 +22,7 @@ if [[ "$label" != storage_sdcard ]]; then
 fi
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 program=/usr/local/libexec/quietmesh-recovery-notify.py
-for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
+for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notification_receipts.py:/usr/local/libexec/notification_receipts.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
     src=${pair%%:*}
     dest=${pair#*:}
     if ! cmp -s -- "$source_dir/$src" "$dest"; then
@@ -44,10 +44,14 @@ for unit in quietmesh-notify-sample.timer quietmesh-notify-send.timer; do
 done
 echo "=== Notification state before test (normal policy) ==="
 notify diagnose normal
-if [[ "$mode" == --test-delivery ]]; then
+if [[ "$mode" == --test-delivery || "$mode" == --test-receipt ]]; then
     echo "=== Refresh observation and queue explicitly synthetic event ==="
     systemctl start quietmesh-notify-sample.service
-    notify enqueue-test concise
+    if [[ "$mode" == --test-receipt ]]; then
+        notify enqueue-receipt-test concise
+    else
+        notify enqueue-test concise
+    fi
     # Only the existing isolated service has provider credentials and sends.
     if ! systemctl start quietmesh-notify-send.service; then
         echo "HOLD: sender service failed; inspect redacted service results" >&2
@@ -56,7 +60,11 @@ if [[ "$mode" == --test-delivery ]]; then
     fi
     echo "=== Notification state after sender ==="
     notify diagnose normal
-    echo "Check phone for QuietMesh notification · Delivery test (synthetic only)."
+    if [[ "$mode" == --test-receipt ]]; then
+        echo "Check phone for QuietMesh receipt test · Operation accepted (synthetic only)."
+    else
+        echo "Check phone for QuietMesh notification · Delivery test (synthetic only)."
+    fi
 fi
 for unit in quietmesh-notify-sample.service quietmesh-notify-send.service; do
     systemctl show "$unit" --property=Id,Result,ExecMainStatus --no-pager
