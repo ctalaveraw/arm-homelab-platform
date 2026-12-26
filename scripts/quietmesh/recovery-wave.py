@@ -1,18 +1,16 @@
-#!/usr/bin/python3
 """R5C local operator: explicit COMPARE02 approval, private SSH, detached systemd jobs."""
 import argparse
 import fcntl
 import hashlib
 import json
 import os
-import re
 import pwd
+import re
 import secrets
 import shlex
 import shutil
 import socket
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -76,7 +74,7 @@ def connect(path):
             write(pin, run(["sudo", "cat", str(PINS / (role + ".known_hosts"))], stdout=subprocess.PIPE).stdout)
         run(["ssh-keygen", "-F", host, "-f", str(pin)], stdout=subprocess.DEVNULL)
         args = ssh_base(path, role)
-        if subprocess.run([*args, "-O", "check", "root@" + host], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        if subprocess.run([*args, "-O", "check", "root@" + host], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode != 0:
             run([*args, "-M", "-N", "-f", "-o", "ControlPersist=24h", "root@" + host])
 
 
