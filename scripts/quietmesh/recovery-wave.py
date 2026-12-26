@@ -146,6 +146,8 @@ def worker(path):
                 require(int(time.time()) < approval["expires"], "approval expired")
                 row = rows[work]
                 source = job(path, approval, "pve", work, "census")
+                if work == CANARY:
+                    require(source["source"] == {"bytes": 4194304, "sha256": "b28eb90c6e5fda561d71ff21d7b25bed7dc21a0d46a37d71171c73f60fd627f0"}, "PVE canary receipt drift")
                 receipt = remote(path, "pve", cmd(path, approval, "source-export", "--work-id", work))
                 received = remote(path, "pbs", cmd(path, approval, "source-stage", "--work-id", work), receipt).decode().strip()
                 require(received == hashlib.sha256(receipt).hexdigest(), "source transfer checksum")
@@ -177,9 +179,8 @@ def worker(path):
                 note(path, {"state": "credential_cleanup_hold", "reason": "unresolved step or SSH loss; reader remains only in PBS /run"})
                 if clean:
                     raise
-            if clean:
-                for role, host in HOSTS.items():
-                    subprocess.run([*ssh_base(path, role), "-O", "exit", "root@" + host], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for role, host in HOSTS.items():
+                subprocess.run([*ssh_base(path, role), "-O", "exit", "root@" + host], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if complete:
             write(path / "complete", b"complete\n")
 
