@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuietMesh notification event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "service",
+    "type",
+    "state",
+    "severity",
+    "headline",
+    "summary",
+    "details",
+    "observed_at",
+    "facts"
+  ],
+  "properties": {
+    "schema": {
+      "const": "quietmesh.notification.v1"
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.-]{0,127}$"
+    },
+    "state": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "severity": {
+      "enum": [
+        "info",
+        "warning"
+      ]
+    },
+    "headline": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "details": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 512
+      }
+    },
+    "observed_at": {
+      "type": "object",
+      "maxProperties": 32,
+      "additionalProperties": {
+        "type": "string",
+        "format": "date-time"
+      }
+    },
+    "facts": {
+      "type": "object",
+      "maxProperties": 64
+    }
+  }
+}

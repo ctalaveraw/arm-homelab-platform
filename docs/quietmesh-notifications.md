@@ -100,3 +100,52 @@ origin, token, sender outbox and tunnel state. If timers are already enabled,
 no additional credential enrollment is needed. Run both oneshot services and
 inspect their redacted diagnostics. A successful observer can still report an
 unavailable status if the underlying recovery view is stale or incomplete.
+
+## Versioned notification contract and presentation profiles
+
+Notifications remain optional. Producers project validated, bounded facts into
+the transport-neutral [notification event v1](../schemas/notification-event-v1.json)
+contract. The recovery producer is the first adapter; it knows about recovery
+phases, while the renderer understands only event presentation fields. Gotify
+receives its ordinary JSON title/message/priority payload. A future webhook
+adapter can use the event object directly; general webhook destinations,
+authentication and routing are not implemented by this change.
+
+The deployment variable `quietmesh_notify_profile` selects one of:
+
+| Profile | Presentation |
+| --- | --- |
+| `concise` (default) | Human headline, byte-match count and change, pending work, capacity and safety caveat, source observation times in UTC. |
+| `verbose` | Concise presentation plus the structured event for troubleshooting. |
+| `json` | Versioned event JSON as the Gotify message text. |
+
+Byte-match counts are not an overall recovery-completion percentage. An
+admission preview is not a reservation or capture approval. Normal progress
+has priority 4; unavailable status or an observed native hold/partial
+receipt view has priority 6. No separate claim about active jobs is inferred.
+Timestamp-only changes do not cause notifications, and changing the profile
+does not reset deduplication. Existing queued deliveries retain their original
+message (new queued deliveries retain their complete rendered payload);
+subsequent events use the configured profile. Delivery remains at-least-once.
+
+On the controller, apply the default by rerunning the normal playbook.
+For verbose delivery persist your choice in your operator deployment
+variables, or pass `-e quietmesh_notify_profile=verbose` each time. The playbook
+rejects unknown profiles. The sender unit is reloaded, not the MCP tunnel.
+
+Preview the actual current sample without posting anything, changing the
+outbox, or reading Gotify credentials:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py preview concise
+
+The preview prints the event and rendered payload. A stale or missing sample
+produces an explicit unavailable warning, not invented counts. Replace
+`concise` with `verbose` or `json` to inspect those profiles.
+
+Future service adapters should supply the same envelope, validate their
+own typed facts, preserve source observation times, redact secrets and
+avoid conflating delivery with operation completion or authority. Device,
+platform, backend, and transport integrations must stay independent.
+The existing outbox and Gotify adapter remain controller-local; extracting
+a shared package, generalized routing, schemas for other services and
+webhooks belongs to the post-recovery portability work, not this rollout.

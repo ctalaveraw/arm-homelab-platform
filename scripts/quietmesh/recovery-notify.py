@@ -205,18 +205,98 @@ def effective(data, current):
             "admission_all_fit": data["admission_all_fit"]}
 
 
-def message(value, data):
+PROFILES = ("concise", "verbose", "json")
+PRIORITIES = {"info": 4, "warning": 6}
+PHASE_LABELS = {
+    "census_required": "Census needed",
+    "historical_byte_match": "Historical byte matches",
+    "archive_qualification_required": "Archive qualification needed",
+    "capture_admission_required": "Capture admission needed",
+    "admission_observed_recheck_required": "Admission rechecks needed",
+}
+
+
+def notification_event(value, data, previous=None):
+    """Recovery adapter: compose an event from the validated safe projection."""
+    event = {
+        "schema": "quietmesh.notification.v1",
+        "service": "QuietMesh recovery",
+        "type": "recovery.status",
+        "state": value["state"],
+        "severity": "warning",
+        "headline": "Status unavailable",
+        "summary": "Recovery status is unavailable or stale.",
+        "details": ["Check observer health. No action authorized."],
+        "observed_at": {},
+        "facts": {},
+    }
     if value["state"] != "observed":
-        return "Recovery status unavailable or stale. Check observer/tunnel health; no action authorized."
-    phases = ", ".join(f"{key}={value['phases'][key]}" for key in PHASES)
-    jobs = ", ".join(f"{key}={job['state']}/accepted:{job['accepted']}/hold:{job['hold']}"
-                     for key, job in value["jobs"].items())
-    return (
-        f"Plan {value['plan_id'][:12]}: {phases}. Native receipt views: {jobs}. "
-        f"All admission previews fit: {value['admission_all_fit']}. "
-        f"PVE {data['pve_observed_at']}; PBS {data['pbs_observed_at']}. "
-        "Non-atomic observations; not job completion, capture approval, or release authority."
+        return event
+    phases = value["phases"]
+    matched = phases["historical_byte_match"]
+    total = sum(phases.values())
+    holds = sum(job["hold"] for job in value["jobs"].values())
+    partial = any(job["state"] != "observed" for job in value["jobs"].values())
+    previous = previous or {}
+    delta = None
+    if previous.get("state") == "observed" and previous.get("plan_id") == value["plan_id"]:
+        prior = previous.get("phases", {}).get("historical_byte_match")
+        if type(prior) is int:
+            delta = matched - prior
+    summary = f"{matched}/{total} volumes historically byte-matched"
+    if delta:
+        summary += f" ({delta:+d} since last delivered status)"
+    details = [
+        f"{PHASE_LABELS[key]}: {phases[key]}"
+        for key in PHASES if key != "historical_byte_match"
+    ]
+    details.append(
+        "Admission previews: all fit at observation."
+        if value["admission_all_fit"] else "Admission previews: not all fit."
     )
+    if holds or partial:
+        details.append(f"Native receipt holds: {holds}; visibility {'partial' if partial else 'observed'}.")
+    details.append("Observation only; not job completion. No capture or release authorized.")
+    times = {target: data[f"{target}_observed_at"] for target in ("pve", "pbs")}
+    event.update(
+        severity="warning" if holds or partial else "info",
+        headline="Attention" if holds or partial else "Progress",
+        summary=summary,
+        details=details,
+        observed_at=times,
+        facts={
+            "plan_id": value["plan_id"], "total_queue": total, "phases": phases,
+            "native_receipts": value["jobs"], "admission_all_fit": value["admission_all_fit"],
+            "atomic_cross_host_sample": False, "capture_authorized": False,
+            "release_authorized": False, "vm_recoverability_proven": False,
+            "job_completion_proven": False,
+        },
+    )
+    return event
+
+
+def render_event(event, profile="concise"):
+    """Transport-neutral event -> Gotify native JSON payload (no Markdown dependency)."""
+    if profile not in PROFILES:
+        raise ValueError("unknown notification profile")
+    if profile == "json":
+        body = json.dumps(event, sort_keys=True, ensure_ascii=False, indent=2)
+    else:
+        lines = [event["summary"], *event["details"]]
+        if event["observed_at"]:
+            times = [
+                f"{key.upper()} {dt.datetime.fromtimestamp(timestamp(value), dt.timezone.utc):%Y-%m-%d %H:%M:%SZ}"
+                for key, value in event["observed_at"].items()
+            ]
+            lines.append("Observed: " + " | ".join(times))
+        if profile == "verbose":
+            lines.extend(("", json.dumps(event, sort_keys=True, ensure_ascii=False, indent=2)))
+        body = "\n".join(lines)
+    return {
+        "title": f"{event['service']} · {event['headline']}",
+        "message": body,
+        "priority": PRIORITIES[event["severity"]],
+    }
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -246,12 +326,11 @@ def endpoint(origin):
     return origin.rstrip("/") + "/message"
 
 
-def deliver(origin, token, body):
+def deliver(origin, token, payload):
     token = validate_token(token)
     request = urllib.request.Request(
         endpoint(origin),
-        data=json.dumps({"title": "QuietMesh recovery", "message": body,
-                         "priority": 5}).encode(),
+        data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", "X-Gotify-Key": token},
         method="POST",
     )
@@ -261,13 +340,20 @@ def deliver(origin, token, body):
             raise ValueError("Gotify delivery rejected")
 
 
-def reconcile(state_path, sample_path, current, send):
+def reconcile(state_path, sample_path, current, send, profile="concise"):
+    if profile not in PROFILES:
+        raise ValueError("unknown notification profile")
     try:
         state = read_json(state_path)
     except FileNotFoundError:
         state = {"last": None, "pending": None}
     if state["pending"] is not None:
-        send(state["pending"]["message"])
+        pending = state["pending"]
+        # Upgrade compatibility: retry the existing payload exactly once per attempt.
+        payload = pending.get("payload")
+        if payload is None:
+            payload = {"title": "QuietMesh recovery", "message": pending["message"], "priority": 5}
+        send(payload)
         state = {"last": state["pending"]["value"], "pending": None}
         write_json(state_path, state, 0o600)
     try:
@@ -277,19 +363,34 @@ def reconcile(state_path, sample_path, current, send):
         data, value = {}, {"state": "unavailable"}
     if value == state["last"]:
         return False
-    body = message(value, data)
-    state["pending"] = {"value": value, "message": body}
+    event = notification_event(value, data, state["last"])
+    payload = render_event(event, profile)
+    state["pending"] = {
+        "value": value, "event": event, "payload": payload,
+        "message": payload["message"],  # Older senders can still drain the outbox.
+    }
     write_json(state_path, state, 0o600)
-    send(body)
+    send(payload)
     write_json(state_path, {"last": value, "pending": None}, 0o600)
     return True
 
 
-def sender():
+def preview(profile):
+    """Inspect the real current feed without delivery, credentials or state writes."""
+    try:
+        data = read_json(SAMPLE)
+        value = effective(data, now())
+    except (OSError, ValueError, TypeError, KeyError):
+        data, value = {}, {"state": "unavailable"}
+    event = notification_event(value, data)
+    print(json.dumps({"event": event, "payload": render_event(event, profile)}, indent=2))
+
+
+def sender(profile="concise"):
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
     token = (creds / "token").read_text().removesuffix("\n")
-    changed = reconcile(STATE, SAMPLE, now(), lambda body: deliver(origin, token, body))
+    changed = reconcile(STATE, SAMPLE, now(), lambda payload: deliver(origin, token, payload), profile)
     print("Recovery notification:", "delivered" if changed else "unchanged")
 
 
@@ -297,11 +398,17 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
             sample()
-        elif sys.argv[1:] == ["send"]:
-            sender()
+        elif len(sys.argv) in (2, 3) and sys.argv[1] in ("send", "preview"):
+            profile = sys.argv[2] if len(sys.argv) == 3 else "concise"
+            if profile not in PROFILES:
+                raise ValueError("invalid profile")
+            if sys.argv[1] == "send":
+                sender(profile)
+            else:
+                preview(profile)
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if sys.argv[1:] in (["sample"], ["send"]) else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

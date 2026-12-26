@@ -18,6 +18,7 @@
         that:
           - inventory_hostname == 'r5c'
           - ansible_connection == 'local'
+          - (quietmesh_notify_profile | default('concise')) in ['concise', 'verbose', 'json']
 
     - name: Trigger state automount
       ansible.builtin.command: /usr/bin/stat /srv/storage/state/services
