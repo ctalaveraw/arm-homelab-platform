@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuietMesh notification-side source page v1",
+  "description": "Internal normalized trusted adapter page; runtime enforces contiguity, immutable stream binding, eligibility, byte limits and atomic admission. Not the upstream receipt journal contract.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "source",
+    "stream",
+    "after_cursor",
+    "rows"
+  ],
+  "properties": {
+    "schema": {
+      "const": "quietmesh.notification.source-page.v1"
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.-]{0,127}$"
+    },
+    "stream": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+    },
+    "after_cursor": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "rows": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "cursor",
+              "origin",
+              "delivery_eligible",
+              "receipt"
+            ],
+            "properties": {
+              "cursor": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9223372036854775807
+              },
+              "origin": {
+                "const": "native"
+              },
+              "delivery_eligible": {
+                "const": true
+              },
+              "receipt": {
+                "$ref": "notification-receipt-batch-v1.json#/properties/receipts/items"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "cursor",
+              "origin",
+              "delivery_eligible",
+              "receipt_id"
+            ],
+            "properties": {
+              "cursor": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9223372036854775807
+              },
+              "origin": {
+                "enum": [
+                  "historical",
+                  "synthetic"
+                ]
+              },
+              "delivery_eligible": {
+                "const": false
+              },
+              "receipt_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

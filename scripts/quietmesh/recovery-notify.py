@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notification_core as core
 import notification_receipts as receipts
+import notification_source as sources
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
@@ -650,6 +651,34 @@ def receipt_self_test(profile):
 
 
 
+def source_self_test():
+    """Offline fixture in an isolated temporary ledger, no network or live cursor."""
+    current = now()
+    receipt = receipt_test_batch(current)["receipts"][0]
+    cutoff = receipt["occurred_at"]
+    page = {"schema": sources.SCHEMA, "source": "notification.self-test",
+            "stream": "synthetic-test", "after_cursor": 0,
+            "rows": [{"cursor": 1, "origin": "native", "delivery_eligible": True,
+                      "receipt": receipt}]}
+    with tempfile.TemporaryDirectory(prefix="quietmesh-source-test-") as directory:
+        path = Path(directory) / "events.sqlite3"
+        if not sources.activate(path, page["source"], page["stream"], 0, cutoff, current):
+            raise ValueError("synthetic activation failed")
+        first = sources.admit_page(path, page, current)
+        replay = sources.admit_page(path, page, current)
+        position = sources.inspect_source(path, page["source"])
+        if (first != {"created": 1, "duplicates": 0, "cursor": 1,
+                      "historical_skipped": 0, "excluded": 0, "replayed": False}
+                or replay != {"created": 0, "duplicates": 0, "cursor": 1,
+                              "historical_skipped": 0, "excluded": 0, "replayed": True}
+                or position["cursor"] != 1 or core.inspect(path)["pending"] != 1):
+            raise ValueError("unexpected source cursor self-test")
+        print("PASS synthetic source first admission and cursor:", json.dumps(first, sort_keys=True))
+        print("PASS synthetic source replay:", json.dumps(replay, sort_keys=True))
+    print("PASS isolated source self-test; no production cursor or phone notification created")
+
+
+
 def sender(profile="concise", policy="normal"):
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
@@ -672,6 +701,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
             sample()
+        elif sys.argv[1:] == ["source-self-test"]:
+            source_self_test()
         elif len(sys.argv) in (2, 3) and sys.argv[1] == "enqueue-receipt-test":
             receipt_self_test(sys.argv[2] if len(sys.argv) == 3 else "concise")
         elif len(sys.argv) in (3, 4) and sys.argv[1] in ("preview-receipts", "enqueue-receipts"):
@@ -717,6 +748,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
