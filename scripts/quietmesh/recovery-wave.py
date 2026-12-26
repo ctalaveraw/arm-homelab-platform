@@ -131,6 +131,8 @@ def worker(path):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         clean = False
         complete = False
+        reader_removed = False
+        ssh_closed = True
         try:
             bundle = json.dumps({"approval": approval, "plan": plan_raw.decode()}).encode()
             for role in HOSTS:
@@ -176,14 +178,43 @@ def worker(path):
         finally:
             try:
                 remote(path, "pbs", cmd(path, approval, "reader-clean"))
+                reader_removed = True
             except Exception:
                 note(path, {"state": "credential_cleanup_hold", "reason": "unresolved step or SSH loss; reader remains only in PBS /run"})
                 if clean:
                     raise
             for role, host in HOSTS.items():
-                subprocess.run([*ssh_base(path, role), "-O", "exit", "root@" + host], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                result = subprocess.run([*ssh_base(path, role), "-O", "exit", "root@" + host], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                socket_path = Path("/tmp") / ("quietmesh-wave-" + str(os.getuid())) / (path.name[:20] + role)
+                ssh_closed = ssh_closed and result.returncode == 0 and not socket_path.exists()
         if complete:
             write(path / "complete", b"complete\n")
+            # This is a new native postcondition record, not a retroactive
+            # terminal claim. Keep original completion semantics intact.
+            try:
+                write(path / "terminal-postconditions.json", json.dumps({
+                "schema": 1, "run_id": path.name,
+                "completion_sha256": hashlib.sha256(b"complete\n").hexdigest(),
+                "approval_sha256": hashlib.sha256((path / "approval.json").read_bytes()).hexdigest(),
+                "plan_sha256": hashlib.sha256(plan_raw).hexdigest(),
+                "events_sha256": hashlib.sha256((path / "events.jsonl").read_bytes()).hexdigest(),
+                "reader_cleanup": reader_removed, "ssh_exit": ssh_closed,
+                "at": int(time.time()),
+                }, sort_keys=True).encode())
+            except OSError:
+                print("HOLD: terminal marker unavailable; do not rerun recovery", flush=True)
+    # Import after releasing the existing worker lock. Publication failure
+    # must not relaunch payload work or invalidate the durable completion.
+    if complete:
+        try:
+            result = subprocess.run(
+                ["/usr/local/sbin/quietmesh-terminal-receipts", "import-native", path.name],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if result.returncode:
+                print("HOLD: terminal publication pending; do not rerun recovery", flush=True)
+        except OSError:
+            print("HOLD: terminal publisher unavailable; do not rerun recovery", flush=True)
 
 
 
