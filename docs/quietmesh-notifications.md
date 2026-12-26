@@ -7,10 +7,10 @@ storage command is introduced. A two-minute sample reads existing snapshots;
 a separate one-minute delivery timer sends changes to Gotify. Neither timer
 starts or stops a recovery job or restarts the tunnel.
 
-The feed contains only the plan ID, phase counts, bounded latest native job
-receipt counts, observation timestamps and admission-fit preview. A changed
-sample, outage or return to visibility triggers a notification. Timestamp-only
-changes do not. A census count of zero does not establish terminal native
+The feed contains only the plan ID, phase counts, bounded historical native job
+receipt counts, observation timestamps, admission-fit preview and bounded optional capacity metrics. A meaningful changed sample is eligible for notification; the independent
+cadence policy below coalesces routine changes. Outage or return to visibility
+triggers a notification. Timestamp-only changes do not. A census count of zero does not establish terminal native
 job or controller cleanup acceptance. Partial/stale observations are reported
 as unavailable, never zero. No capacity is reserved, no recovery or release is
 authorized. Standalone native units without matching receipts are not inferred
@@ -149,3 +149,57 @@ platform, backend, and transport integrations must stay independent.
 The existing outbox and Gotify adapter remain controller-local; extracting
 a shared package, generalized routing, schemas for other services and
 webhooks belongs to the post-recovery portability work, not this rollout.
+
+## Event primitives and domain extensions
+
+The first published version requires a unique event ID (stable across retries),
+emission timestamp, stable producer ID (not an MCP tool name), stable subject,
+event type and state, severity, service label, headline, summary, details and
+source observation timestamps. Empty observation timestamps mean unavailable,
+not fresh. The optional action is plain text, not an executable instruction.
+An optional correlation ID associates related events (recovery uses the plan,
+not a claimed active run). Optional namespaced `extensions` objects carry producer-validated business
+facts. Recovery uses `quietmesh.recovery`; a future OS/device/CI producer can use
+a different namespace or omit extensions entirely. The renderer does not know
+about storage, MCP or how the producer collected evidence. It is not an ingress
+API for arbitrary untrusted events, commands, links or credential-bearing data.
+
+The recovery adapter labels the older native receipt counters as historical,
+keeps them in verbose/JSON, and only highlights holds/partial visibility in
+concise. It includes available PBS capacity and preview headroom above the
+operational buffer when these are present in validated status, not a
+reservation. It gives a conservative next review action and preserves source
+timestamps. It does not infer a current wave/run name, live throughput,
+terminal result or a detail URL from a plan ID. Those require a correlated
+workflow receipt and trusted detail endpoint; omit until available.
+
+## Independent cadence policy
+
+The deployment variable `quietmesh_notify_policy` is independent of
+`quietmesh_notify_profile`:
+
+| Policy | Delivery |
+| --- | --- |
+| `normal` (default) | Immediate first status, visibility change, plan change, native hold/visibility change, admission-fit change, zero preview-headroom transition, match regression or census/qualification zero milestone; ordinary progress coalesced to at most once per 15 minutes. |
+| `quiet` | Only those meaningful transitions; routine progress is suppressed. |
+| `debug` | Every meaningful changed sample without the 15-minute cooldown (still deduplicates unchanged observations and ignores sub-GiB capacity jitter within a band). |
+
+All policies ignore timestamp-only changes. No unchanged periodic heartbeat is
+sent: the current status view does not prove an active job. A future correlated
+workflow producer may supply a bounded active-job heartbeat. Progress is compared
+with last delivered status, so a digest includes accumulated change. The durable
+sender records successful send time across restarts. Existing state without a
+send timestamp allows the first changed normal update. Pending payloads survive
+profile/policy changes; retries preserve original ID and presentation. This is
+sampled-state coalescing, not a guaranteed event ledger: intermediate changes
+between observations may not be seen. Failure/outage and recovery are delivered
+on observed transitions; repeated unchanged failures are not spammed.
+
+For example, verbose but quiet:
+
+    ansible-playbook -K ansible/playbooks/quietmesh-notify.yml -e quietmesh_notify_profile=verbose -e quietmesh_notify_policy=quiet
+
+For troubleshooting, pass `-e quietmesh_notify_policy=debug`. The default
+normal/concise combination is recommended for overnight recovery. Persist
+non-default choices in operator deployment variables; rerunning without them
+restores defaults. Gotify priority is independent of cadence.

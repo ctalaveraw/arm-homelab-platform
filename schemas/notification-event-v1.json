@@ -13,7 +13,10 @@
     "summary",
     "details",
     "observed_at",
-    "facts"
+    "event_id",
+    "emitted_at",
+    "source",
+    "subject"
   ],
   "properties": {
     "schema": {
@@ -35,8 +38,11 @@
     },
     "severity": {
       "enum": [
+        "debug",
         "info",
-        "warning"
+        "warning",
+        "error",
+        "critical"
       ]
     },
     "headline": {
@@ -65,9 +71,42 @@
         "format": "date-time"
       }
     },
-    "facts": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "emitted_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.-]{0,127}$"
+    },
+    "subject": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "action": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "extensions": {
       "type": "object",
-      "maxProperties": 64
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z0-9_-]+)+$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "maxProperties": 64
+      }
+    },
+    "correlation_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
     }
   }
 }

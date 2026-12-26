@@ -12,6 +12,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
@@ -35,6 +36,28 @@ def count(value):
     if type(value) is not int or not 0 <= value <= 100000:
         raise ValueError("invalid count")
     return value
+
+
+def optional_bytes(value):
+    if value is None:
+        return None
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise ValueError("invalid byte count")
+    return value
+
+
+def capacity_fields(raw):
+    return {
+        "available_bytes": optional_bytes(raw.get("capacity", {}).get("observed_available_bytes")),
+        "above_buffer_bytes": (
+            optional_bytes(raw["admission_preview"].get("unreserved_above_buffer_bytes"))
+            if raw.get("capacity", {}).get("observed_available_bytes") is not None else None
+        ),
+        "preview_count": (
+            count(raw["admission_preview"]["count"])
+            if "count" in raw["admission_preview"] else None
+        ),
+    }
 
 
 def projection(raw, now):
@@ -77,6 +100,7 @@ def projection(raw, now):
         "plan_id": raw["plan_id"], "pve_observed_at": times[0],
         "pbs_observed_at": times[1], "phases": phases, "jobs": holds,
         "admission_all_fit": admission["all_fit"],
+        "capacity": capacity_fields(raw),
         "release_authorized": False,
     }
 
@@ -202,11 +226,21 @@ def effective(data, current):
         raise ValueError("invalid admission preview")
     return {"state": "observed", "plan_id": data["plan_id"],
             "phases": phases, "jobs": jobs,
-            "admission_all_fit": data["admission_all_fit"]}
+            "admission_all_fit": data["admission_all_fit"],
+            "capacity": {
+                "available_bytes": optional_bytes(data.get("capacity", {}).get("available_bytes")),
+                "above_buffer_bytes": optional_bytes(data.get("capacity", {}).get("above_buffer_bytes")),
+                "preview_count": (
+                    count(data["capacity"]["preview_count"])
+                    if data.get("capacity", {}).get("preview_count") is not None else None
+                ),
+            }}
 
 
 PROFILES = ("concise", "verbose", "json")
-PRIORITIES = {"info": 4, "warning": 6}
+PRIORITIES = {"debug": 1, "info": 4, "warning": 6, "error": 8, "critical": 10}
+POLICIES = ("normal", "quiet", "debug")
+PROGRESS_INTERVAL = 15 * 60
 PHASE_LABELS = {
     "census_required": "Census needed",
     "historical_byte_match": "Historical byte matches",
@@ -216,19 +250,23 @@ PHASE_LABELS = {
 }
 
 
-def notification_event(value, data, previous=None):
+def notification_event(value, data, previous=None, current=None):
     """Recovery adapter: compose an event from the validated safe projection."""
     event = {
         "schema": "quietmesh.notification.v1",
+        "event_id": str(uuid.uuid4()),
+        "emitted_at": dt.datetime.fromtimestamp(now() if current is None else current, dt.timezone.utc).isoformat(),
+        "source": "quietmesh.recovery-observer",
+        "subject": "storage-recovery",
         "service": "QuietMesh recovery",
         "type": "recovery.status",
         "state": value["state"],
         "severity": "warning",
         "headline": "Status unavailable",
         "summary": "Recovery status is unavailable or stale.",
-        "details": ["Check observer health. No action authorized."],
+        "details": ["No action authorized."],
+        "action": "Check observer health.",
         "observed_at": {},
-        "facts": {},
     }
     if value["state"] != "observed":
         return event
@@ -250,27 +288,43 @@ def notification_event(value, data, previous=None):
         f"{PHASE_LABELS[key]}: {phases[key]}"
         for key in PHASES if key != "historical_byte_match"
     ]
+    capacity = value.get("capacity", {})
     details.append(
+        "Admission previews: none observed." if capacity.get("preview_count") == 0 else
         "Admission previews: all fit at observation."
         if value["admission_all_fit"] else "Admission previews: not all fit."
     )
+    if capacity.get("available_bytes") is not None:
+        details.append(f"PBS free: {capacity['available_bytes'] / 2**30:.1f} GiB observed.")
+        if capacity.get("above_buffer_bytes") is not None:
+            details.append(f"Preview headroom above buffer: {capacity['above_buffer_bytes'] / 2**30:.1f} GiB.")
     if holds or partial:
-        details.append(f"Native receipt holds: {holds}; visibility {'partial' if partial else 'observed'}.")
+        details.append(f"Historical native receipt holds: {holds}; visibility {'partial' if partial else 'observed'}.")
     details.append("Observation only; not job completion. No capture or release authorized.")
     times = {target: data[f"{target}_observed_at"] for target in ("pve", "pbs")}
+    action = (
+        "Review historical receipt holds or incomplete visibility before further work."
+        if holds or partial else
+        "Review terminal evidence before planning admissions; do not launch competing work."
+        if phases["archive_qualification_required"] or phases["census_required"] else
+        "Review fresh admission and terminal evidence before any separately approved action."
+    )
     event.update(
+        correlation_id=f"recovery-plan:{value['plan_id']}",
+        action=action,
         severity="warning" if holds or partial else "info",
         headline="Attention" if holds or partial else "Progress",
         summary=summary,
         details=details,
         observed_at=times,
-        facts={
+        extensions={"quietmesh.recovery": {
             "plan_id": value["plan_id"], "total_queue": total, "phases": phases,
-            "native_receipts": value["jobs"], "admission_all_fit": value["admission_all_fit"],
+            "historical_native_receipts": value["jobs"], "admission_all_fit": value["admission_all_fit"],
+            "capacity": capacity,
             "atomic_cross_host_sample": False, "capture_authorized": False,
             "release_authorized": False, "vm_recoverability_proven": False,
             "job_completion_proven": False,
-        },
+        }},
     )
     return event
 
@@ -282,7 +336,9 @@ def render_event(event, profile="concise"):
     if profile == "json":
         body = json.dumps(event, sort_keys=True, ensure_ascii=False, indent=2)
     else:
-        lines = [event["summary"], *event["details"]]
+        lines = [event["summary"], *event.get("details", [])]
+        if event.get("action"):
+            lines.append("Next: " + event["action"])
         if event["observed_at"]:
             times = [
                 f"{key.upper()} {dt.datetime.fromtimestamp(timestamp(value), dt.timezone.utc):%Y-%m-%d %H:%M:%SZ}"
@@ -340,13 +396,71 @@ def deliver(origin, token, payload):
             raise ValueError("Gotify delivery rejected")
 
 
-def reconcile(state_path, sample_path, current, send, profile="concise"):
+def important_transition(value, previous):
+    """Recovery-specific policy hints; not execution or terminal assertions."""
+    if not previous or value["state"] != previous["state"]:
+        return True
+    if value["state"] != "observed":
+        return False
+    if value["plan_id"] != previous["plan_id"]:
+        return True
+    if value["admission_all_fit"] != previous["admission_all_fit"]:
+        return True
+    headroom = value.get("capacity", {}).get("above_buffer_bytes")
+    prior_headroom = previous.get("capacity", {}).get("above_buffer_bytes")
+    if headroom is not None and prior_headroom is not None and (headroom == 0) != (prior_headroom == 0):
+        return True
+    for target in ("pve", "pbs"):
+        a, b = value["jobs"][target], previous["jobs"][target]
+        if (a["state"], a["hold"]) != (b["state"], b["hold"]):
+            return True
+    phases, old = value["phases"], previous["phases"]
+    return (
+        phases["historical_byte_match"] < old["historical_byte_match"]
+        or any((phases[k] == 0) != (old[k] == 0)
+               for k in ("census_required", "archive_qualification_required"))
+    )
+
+
+def meaningful_change(value, previous):
+    if not previous or value["state"] != previous["state"]:
+        return True
+    if value["state"] != "observed":
+        return False
+    if any(value[key] != previous[key] for key in ("plan_id", "phases", "jobs", "admission_all_fit")):
+        return True
+    # Suppress minor capacity jitter; compare whole GiB bands, not raw bytes.
+    for key in ("available_bytes", "above_buffer_bytes"):
+        a = value.get("capacity", {}).get(key)
+        b = previous.get("capacity", {}).get(key)
+        if (None if a is None else a // 2**30) != (None if b is None else b // 2**30):
+            return True
+    return value.get("capacity", {}).get("preview_count") != previous.get("capacity", {}).get("preview_count")
+
+
+def should_notify(changed, important, current, last_sent_at, policy):
+    """Generic cadence gate: presentation and producer are independent."""
+    if policy not in POLICIES:
+        raise ValueError("unknown notification policy")
+    if not changed:
+        return False
+    if important or policy == "debug":
+        return True
+    if policy == "quiet":
+        return False
+    return last_sent_at is None or current - last_sent_at >= PROGRESS_INTERVAL
+
+
+def reconcile(state_path, sample_path, current, send, profile="concise", policy="normal"):
+    if policy not in POLICIES:
+        raise ValueError("unknown notification policy")
     if profile not in PROFILES:
         raise ValueError("unknown notification profile")
     try:
         state = read_json(state_path)
     except FileNotFoundError:
         state = {"last": None, "pending": None}
+    delivered = False
     if state["pending"] is not None:
         pending = state["pending"]
         # Upgrade compatibility: retry the existing payload exactly once per attempt.
@@ -354,16 +468,19 @@ def reconcile(state_path, sample_path, current, send, profile="concise"):
         if payload is None:
             payload = {"title": "QuietMesh recovery", "message": pending["message"], "priority": 5}
         send(payload)
-        state = {"last": state["pending"]["value"], "pending": None}
+        state = {"last": state["pending"]["value"], "pending": None, "last_sent_at": current}
+        delivered = True
         write_json(state_path, state, 0o600)
     try:
         data = read_json(sample_path)
         value = effective(data, current)
     except (OSError, ValueError, TypeError, KeyError):
         data, value = {}, {"state": "unavailable"}
-    if value == state["last"]:
-        return False
-    event = notification_event(value, data, state["last"])
+    important = important_transition(value, state["last"])
+    if not should_notify(meaningful_change(value, state["last"]) or important, important,
+                         current, state.get("last_sent_at"), policy):
+        return delivered
+    event = notification_event(value, data, state["last"], current)
     payload = render_event(event, profile)
     state["pending"] = {
         "value": value, "event": event, "payload": payload,
@@ -371,7 +488,7 @@ def reconcile(state_path, sample_path, current, send, profile="concise"):
     }
     write_json(state_path, state, 0o600)
     send(payload)
-    write_json(state_path, {"last": value, "pending": None}, 0o600)
+    write_json(state_path, {"last": value, "pending": None, "last_sent_at": current}, 0o600)
     return True
 
 
@@ -386,11 +503,11 @@ def preview(profile):
     print(json.dumps({"event": event, "payload": render_event(event, profile)}, indent=2))
 
 
-def sender(profile="concise"):
+def sender(profile="concise", policy="normal"):
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
     token = (creds / "token").read_text().removesuffix("\n")
-    changed = reconcile(STATE, SAMPLE, now(), lambda payload: deliver(origin, token, payload), profile)
+    changed = reconcile(STATE, SAMPLE, now(), lambda payload: deliver(origin, token, payload), profile, policy)
     print("Recovery notification:", "delivered" if changed else "unchanged")
 
 
@@ -398,13 +515,16 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
             sample()
-        elif len(sys.argv) in (2, 3) and sys.argv[1] in ("send", "preview"):
-            profile = sys.argv[2] if len(sys.argv) == 3 else "concise"
+        elif len(sys.argv) in (2, 3, 4) and sys.argv[1] in ("send", "preview"):
+            profile = sys.argv[2] if len(sys.argv) >= 3 else "concise"
+            policy = sys.argv[3] if len(sys.argv) == 4 else "normal"
             if profile not in PROFILES:
                 raise ValueError("invalid profile")
             if sys.argv[1] == "send":
-                sender(profile)
+                sender(profile, policy)
             else:
+                if len(sys.argv) == 4:
+                    raise ValueError("preview does not accept policy")
                 preview(profile)
         else:
             raise ValueError("invalid mode")
