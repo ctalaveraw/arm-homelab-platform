@@ -105,3 +105,37 @@ privileged collector files or grant additional remote rights.
 For rollback, use the previous sealed release SHA with the existing
 deployment playbook. No automatic activation or recovery mutation is part
 of the build stage.
+
+
+## COMPARE02 operator wave (separate launch)
+
+After a successful paired rollout, both native hosts should report
+`PASS COMPARE02 wave runner staged (not executed)`. The existing MCP remains
+read-only. On the controller, as runner in a foreground terminal, run:
+
+```sh
+cd /srv/platform
+python3 scripts/quietmesh/recovery-wave.py run
+```
+
+The script exports the current reviewed plan, displays the exact 17 reviewed
+bulk rows, and requires the literal COMPARE02 approval. Confirm no competing
+storage jobs, authenticate to each pinned host, and keep the printed run ID.
+A detached controller unit coordinates detached native units; a lost terminal
+does not cancel them. Root SSH multiplexers are private to the operator UID
+while running; they are closed when the controller worker exits. The
+existing restore-only credential never enters MCP or Git.
+
+```sh
+python3 scripts/quietmesh/recovery-wave.py status RUN_ID
+python3 scripts/quietmesh/recovery-wave.py pause RUN_ID
+python3 scripts/quietmesh/recovery-wave.py resume RUN_ID
+```
+
+Resume requires the same unexpired scope. Pause is between rows, not a forced
+termination. A missing or HOLD native receipt is not retried automatically.
+After interrupted transport/reboot, inspect the named native unit and its
+durable intent/result before retrying. No automatic boot-time execution.
+A cleanup hold may retain the restore credential on PBS in a root-only /run
+directory until reconciliation; never delete it while qualification could be
+active. Capture, hot pool, release and new storage backend support are excluded.
