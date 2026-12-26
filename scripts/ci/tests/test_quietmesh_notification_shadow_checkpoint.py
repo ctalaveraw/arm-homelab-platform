@@ -1,6 +1,5 @@
 """Shadow continuity across controller invocations, never a delivery cursor."""
 
-import asyncio
 import fcntl
 import tempfile
 import unittest
