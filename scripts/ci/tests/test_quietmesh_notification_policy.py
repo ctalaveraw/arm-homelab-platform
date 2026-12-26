@@ -61,7 +61,8 @@ class SamplePolicyTests(unittest.TestCase):
         self.assertEqual(report["status_pending_decision"], "discard_superseded")
         self.assertEqual(report["progress_interval_seconds"], 1800)
         self.assertEqual(self.state.read_bytes(), before)
-        self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 2, self.sent.append, policy="debug"))
+        self.assertFalse(notify.reconcile(self.state, self.sample, NOW + 2, self.sent.append, policy="debug"))
+        self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 61, self.sent.append, policy="debug"))
         self.assertEqual(len(self.sent), 2)
         self.assertIn("+2 since last delivered status", self.sent[-1]["message"])
         self.assertFalse(self.queue.exists())
@@ -87,7 +88,8 @@ class SamplePolicyTests(unittest.TestCase):
         self.fail_send(hold=1)
         pending = notify.read_json(self.state)["pending"]["payload"]
         self.write_sample(NOW + 2, 2, hold=1)
-        self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 2, self.sent.append, policy="quiet"))
+        self.assertFalse(notify.reconcile(self.state, self.sample, NOW + 2, self.sent.append, policy="quiet"))
+        self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 61, self.sent.append, policy="quiet"))
         self.assertEqual(self.sent[-1], pending)
         self.assertEqual(len(self.sent), 2)
 
