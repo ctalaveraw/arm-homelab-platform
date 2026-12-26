@@ -241,5 +241,167 @@ class NotifyTests(unittest.TestCase):
                 notify.endpoint("http://10.0.0.51:8080")
 
 
+def admission_fixture():
+    """Synthetic contract fixture based on the reported batch, never live evidence."""
+    event = notify.test_event(NOW)
+    event.update(
+        source="fixture.recovery", type="recovery.admission", service="Recovery fixture",
+        operation_id="fixture-ADMISSION04", correlation_id="fixture-recovery",
+        headline="Admission complete (fixture)", summary="7 of 7 admissions accepted (synthetic).",
+        verification="independently_verified",
+        evidence=[{"source": "fixture.recovery", "reference": "synthetic-terminal-receipt"}],
+    )
+    return event
+
+
+class ExplicitEventTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.queue = self.root / "events.sqlite3"
+        self.core = notify.core
+
+    def test_explicit_terminal_requires_identity_evidence_and_valid_chronology(self):
+        event = admission_fixture()
+        self.assertEqual(self.core.load_event(self.core.validate(event).encode()), event)
+        for key, value in (
+            ("operation_id", ""), ("evidence", []), ("evidence", [{"source": "fixture", "reference": ""}]),
+            ("state", "observed"), ("verification", "inferred"), ("kind", "progress"),
+            ("occurred_at", "2099-01-01T00:00:00Z"), ("summary", "bad\nline"),
+            ("action_required", True), ("event_id", "invalid"),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.core.validate(dict(event, **{key: value}))
+        with self.assertRaises(ValueError):
+            self.core.load_event(b'{"schema":1,"schema":2}')
+        with self.assertRaises(ValueError):
+            self.core.load_event(b" " * (self.core.MAX_EVENT_BYTES + 1))
+
+    def test_terminal_dedup_and_identity_conflict(self):
+        event = admission_fixture()
+        self.assertTrue(self.core.enqueue(self.queue, event, NOW))
+        self.assertFalse(self.core.enqueue(self.queue, event, NOW, "json"))
+        with self.assertRaises(self.core.EventConflict):
+            self.core.enqueue(self.queue, dict(event, summary="different"), NOW)
+        sent = []
+        self.assertEqual(self.core.dispatch_one(self.queue, NOW, sent.append), "accepted")
+        self.assertIn("7 of 7", sent[0]["body"])
+        self.assertNotIn("synthetic-terminal-receipt", sent[0]["body"])
+        self.assertFalse(self.core.enqueue(self.queue, event, NOW))
+        self.assertEqual(self.core.dispatch_one(self.queue, NOW, sent.append), "empty")
+        self.assertEqual(self.core.inspect(self.queue)["accepted"], 1)
+
+    def test_same_operation_different_events_and_priority(self):
+        import uuid
+        first = admission_fixture()
+        second = dict(first, event_id=str(uuid.uuid4()), kind="hold", state="held",
+                      severity="critical", headline="Hold", action_required=True, action="Review")
+        self.core.enqueue(self.queue, first, NOW)
+        self.core.enqueue(self.queue, second, NOW)
+        sent = []
+        self.core.dispatch_one(self.queue, NOW, sent.append)
+        self.core.dispatch_one(self.queue, NOW, sent.append)
+        self.assertEqual([item["severity"] for item in sent], ["critical", "info"])
+
+    def test_backoff_exhaustion_and_operator_retry(self):
+        event = admission_fixture()
+        self.core.enqueue(self.queue, event, NOW, "json")
+        def fail(_):
+            raise OSError("synthetic provider failure")
+        current = NOW
+        for attempt in range(self.core.MAX_ATTEMPTS):
+            with self.assertRaises(OSError):
+                self.core.dispatch_one(self.queue, current, fail)
+            if attempt < self.core.MAX_ATTEMPTS - 1:
+                self.assertEqual(self.core.dispatch_one(self.queue, current + 1, fail), "waiting")
+            current += min(900, 60 * 2 ** attempt)
+        self.assertEqual(self.core.inspect(self.queue)["exhausted"], 1)
+        self.assertEqual(self.core.inspect(self.queue)["exhausted_event_ids"], [event["event_id"]])
+        self.assertFalse(self.core.enqueue(self.queue, event, current))
+        self.core.retry_exhausted(self.queue, event["event_id"], current)
+        sent = []
+        self.core.dispatch_one(self.queue, current, sent.append)
+        self.assertEqual(json.loads(sent[0]["body"]), event)
+        self.assertEqual(self.core.inspect(self.queue)["exhausted"], 0)
+
+    def test_failed_event_does_not_block_another_after_restart(self):
+        import uuid
+        first = admission_fixture()
+        self.core.enqueue(self.queue, first, NOW, "json")
+        with self.assertRaises(OSError):
+            self.core.dispatch_one(self.queue, NOW, lambda _: (_ for _ in ()).throw(OSError()))
+        second = dict(first, event_id=str(uuid.uuid4()), operation_id="other-operation")
+        self.core.enqueue(self.queue, second, NOW + 1)
+        sent = []
+        self.core.dispatch_one(self.queue, NOW + 1, sent.append)
+        self.assertIn("other-operation", sent[0]["body"])
+        self.core.dispatch_one(self.queue, NOW + 60, sent.append)
+        self.assertEqual(json.loads(sent[1]["body"]), first)
+
+    def test_urgent_before_legacy_even_in_quiet_mode(self):
+        sample, state, creds = self.root / "sample", self.root / "state", self.root / "creds"
+        creds.mkdir()
+        (creds / "origin").write_text("https://example.invalid")
+        (creds / "token").write_text("synthetic")
+        self.core.enqueue(self.queue, admission_fixture(), NOW)
+        with (
+            patch.object(notify, "EVENTS", self.queue),
+            patch.object(notify, "STATE", state),
+            patch.object(notify, "SAMPLE", sample),
+            patch.object(notify, "now", return_value=NOW),
+            patch.dict(notify.os.environ, {"CREDENTIALS_DIRECTORY": str(creds)}),
+            patch.object(notify, "deliver") as deliver,
+            patch.object(notify, "reconcile") as reconcile,
+        ):
+            notify.sender(policy="quiet")
+            self.assertIn("7 of 7", deliver.call_args.args[2]["message"])
+            reconcile.assert_not_called()
+
+    def test_stale_routine_superseded_and_diagnosis_readonly(self):
+        sample, state = self.root / "sample", self.root / "state"
+        data = notify.projection(raw(), NOW)
+        notify.write_json(sample, data, 0o640)
+        sent = []
+        notify.reconcile(state, sample, NOW, sent.append)
+        data["phases"]["admission_observed_recheck_required"] += 1
+        data["phases"]["census_required"] -= 1
+        notify.write_json(sample, data, 0o640)
+        with self.assertRaises(OSError):
+            notify.reconcile(state, sample, NOW + 1, lambda _: (_ for _ in ()).throw(OSError()), policy="debug")
+        before = state.read_bytes()
+        report = notify.diagnose(state, sample, self.queue, NOW + 400)
+        self.assertEqual(report["feed"], "unavailable")
+        self.assertEqual(report["status_decision"], "immediate")
+        self.assertTrue(report["status_pending"])
+        self.assertEqual(state.read_bytes(), before)
+        self.assertFalse(self.queue.exists())
+        notify.reconcile(state, sample, NOW + 400, sent.append)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("unavailable", sent[-1]["message"])
+
+    def test_aggregate_admission_change_is_not_terminal(self):
+        data = notify.projection(raw(), NOW)
+        before = notify.effective(data, NOW)
+        data["phases"]["admission_observed_recheck_required"] += 7
+        data["phases"]["census_required"] -= 7
+        after = notify.effective(data, NOW)
+        event = notify.notification_event(after, data, before, NOW)
+        self.assertEqual(event["state"], "observed")
+        self.assertFalse(event["extensions"]["quietmesh.recovery"]["job_completion_proven"])
+        self.assertIn("admission receipts +7 observed", event["summary"])
+        self.assertFalse(notify.should_notify(True, notify.important_transition(after, before), NOW, NOW, "normal"))
+
+    def test_ledger_bound_and_emission_freshness(self):
+        import uuid
+        event = admission_fixture()
+        with patch.object(self.core, "MAX_EVENTS", 1):
+            self.core.enqueue(self.queue, event, NOW)
+            with self.assertRaises(self.core.LedgerFull):
+                self.core.enqueue(self.queue, dict(event, event_id=str(uuid.uuid4())), NOW)
+        with self.assertRaises(ValueError):
+            self.core.enqueue(self.queue, notify.test_event(NOW + 10), NOW)
+
+
 if __name__ == "__main__":
     unittest.main()

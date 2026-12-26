@@ -87,8 +87,8 @@ writes. To stop optional notifications without touching recovery or the tunnel:
     sudo systemctl disable --now quietmesh-notify-sample.timer quietmesh-notify-send.timer
     sudo systemctl stop quietmesh-notify-sample.service quietmesh-notify-send.service
 
-The sender currently has one durable pending message (coalesces intermediate
-unobserved status changes), not a general event ledger or terminal-job notifier.
+The sampled-status sender has one durable pending message (coalesces intermediate
+unobserved status changes). Explicit urgent events use a separate ledger below.
 This is a small, Python standard-library delivery adapter; future platform
 backends can publish a typed projection without embedding Gotify in the model,
 storage engine, or device agent.
@@ -146,9 +146,9 @@ Future service adapters should supply the same envelope, validate their
 own typed facts, preserve source observation times, redact secrets and
 avoid conflating delivery with operation completion or authority. Device,
 platform, backend, and transport integrations must stay independent.
-The existing outbox and Gotify adapter remain controller-local; extracting
-a shared package, generalized routing, schemas for other services and
-webhooks belongs to the post-recovery portability work, not this rollout.
+The controller-local status outbox and Gotify adapter remain compatible. The
+explicit urgent-event core below is independent of those components. Broader
+progress routing, network ingress and additional providers remain future work.
 
 ## Event primitives and domain extensions
 
@@ -190,7 +190,9 @@ workflow producer may supply a bounded active-job heartbeat. Progress is compare
 with last delivered status, so a digest includes accumulated change. The durable
 sender records successful send time across restarts. Existing state without a
 send timestamp allows the first changed normal update. Pending payloads survive
-profile/policy changes; retries preserve original ID and presentation. This is
+profile/policy changes; retries preserve original ID and presentation. A
+superseded or expired routine observation can be discarded without advancing
+last-delivered status; a fresh important observation takes precedence. This is
 sampled-state coalescing, not a guaranteed event ledger: intermediate changes
 between observations may not be seen. Failure/outage and recovery are delivered
 on observed transitions; repeated unchanged failures are not spammed.
@@ -203,3 +205,102 @@ For troubleshooting, pass `-e quietmesh_notify_policy=debug`. The default
 normal/concise combination is recommended for overnight recovery. Persist
 non-default choices in operator deployment variables; rerunning without them
 restores defaults. Gotify priority is independent of cadence.
+
+## Explicit urgent events (v2) — independent of sampled status
+
+The [notification v2 schema](../schemas/notification-event-v2.json) is an
+additive, separate contract for explicit terminal, safety hold and
+operator-action events. It does not reinterpret v1 status observations. A
+trusted producer must supply a stable event UUID, operation and correlation
+IDs, source, subject, event type, kind, state, verification status, severity,
+human presentation, action-required flag, evidence references and distinct
+occurrence, observation and emission timestamps. The core validates the
+envelope and chronology, **not the truth of the evidence**. Never submit raw
+logs, credentials, filesystem paths containing secrets or unrelated data.
+A terminal assertion requires a correlated producer receipt; independent
+verification is an additional assertion, not automatic.
+
+The core uses only Python's standard library and SQLite. No MCP, Gotify,
+recovery workflow, OS scheduler, LLM or architecture is required by the
+core. The existing controller sender is the first adapter; only it maps
+the neutral title/body/severity to Gotify. The recovery observer still
+publishes v1 sampled status. The new core's five independent profiles are
+concise, detailed, verbose, JSON and debug. The legacy v1 detailed profile
+is currently the same as concise; debug is the same as verbose.
+
+### Trust boundary and delivery guarantees
+
+The controller accepts explicit events only from an administrator or a
+local producer explicitly authorized to use the sender filesystem identity.
+No network listener, arbitrary MCP tool, broader service ACL, or producer
+credential access was added. Authorization to use the queue is not an
+authorization to run recovery or attest an operation. Do not grant arbitrary
+applications the sender identity; future producer adapters need scoped
+ingress and evidence verification. The sender timer remains the sole
+network dispatcher.
+
+A caller submits a validated event JSON document from standard input:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py enqueue concise < event.json
+
+Reusing the same UUID with identical event content returns already recorded;
+reusing it with different content fails. Two different event IDs for one
+operation are not deduplicated against each other. The profile is selected
+at first admission. Events are persisted in the sender-only
+`events-v2.sqlite3` file on the state mount. All explicit events bypass
+normal/quiet routine gates; higher severity eligible events first, one
+per send invocation. Failed attempts back off (60, 120, 240, 480, 900
+seconds before the remaining attempts; maximum six attempts), allowing
+other eligible events to proceed. Exhaustion is retained in the ledger, not
+silently deleted. A provider acceptance is not a phone receipt; ambiguous
+network acknowledgment or interruption can repeat an event. Attempts are
+persisted before sending, so an interruption can consume a retry attempt.
+There is no exactly-once guarantee or infinite retry promise.
+
+The bounded ledger holds at most 4096 events including accepted and
+exhausted ones; it explicitly refuses new events at capacity rather than
+dropping history or forgetting deduplication. Review a retention/archive
+policy before reaching the limit; this increment does not automatically
+purge events. Diagnose includes exhausted IDs (at most 20) for repair.
+After restoring provider health, explicitly retry an exhausted event by
+its original UUID; do not run a manual sender concurrently with systemd:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py retry EVENT_UUID
+
+Until a trusted workflow producer is wired, no actual operation event is
+created automatically from status. Specifically, ADMISSION04's aggregate
+28 to 35 admission receipt change is sampled progress, not a batch
+completion event. A fixture demonstrates the missing terminal path in
+CI; a real notification requires its correlated terminal evidence.
+Do not replay ADMISSION04 or fabricate a terminal event to test delivery.
+
+### Controller acceptance (after review and merge)
+
+    cd /srv/platform
+    git switch main
+    git pull --ff-only github main
+    ansible-playbook -K ansible/playbooks/quietmesh-notify.yml
+    sudo bash scripts/quietmesh/notify-accept.sh --test-delivery
+
+Use the normal playbook for existing activation; if this is a first
+deployment or the timers are intentionally disabled, use the existing
+explicit activation option only when desired. The acceptance helper checks
+controller identity, state mount, installed source equality, timer and
+service state; it reports redacted queue/visibility/cadence metadata. With
+`--test-delivery`, it refreshes the sample and queues one clearly labeled
+synthetic event via the real isolated sender (not an ADMISSION04 alert).
+If another urgent event is ahead of the test, the timer will continue
+dispatching eligible events. Expect an explicit provider acceptance and
+the synthetic delivery test on your phone. Run with `--read-only` for
+inspection without enqueueing, refreshing or sending. The diagnostic
+normal-policy decision is illustrative; supply the actual policy if it
+differs:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py diagnose quiet
+
+Migration is additive: existing credentials, v1 state, timers and tuneables
+are retained; no MCP tunnel restart or recovery-host deployment. Existing
+timer activation stays unchanged. The SQLite ledger is created only when
+an explicit event is admitted. Do not remove it when troubleshooting or
+rolling back; older versions cannot dispatch that ledger, so retain it
+and resume with the new sender later.
