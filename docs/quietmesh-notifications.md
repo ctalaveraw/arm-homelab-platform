@@ -180,19 +180,21 @@ The deployment variable `quietmesh_notify_policy` is independent of
 
 | Policy | Delivery |
 | --- | --- |
-| `normal` (default) | Immediate first status, visibility change, plan change, native hold/visibility change, admission-fit change, zero preview-headroom transition, match regression or census/qualification zero milestone; ordinary progress coalesced to at most once per 15 minutes. |
+| `normal` (default) | Immediate first status, visibility change, plan change, native hold/visibility change, admission-fit change, zero preview-headroom transition, match regression or census/qualification zero milestone; ordinary progress coalesced to at most once per configured interval (15 minutes by default). |
 | `quiet` | Only those meaningful transitions; routine progress is suppressed. |
-| `debug` | Every meaningful changed sample without the 15-minute cooldown (still deduplicates unchanged observations and ignores sub-GiB capacity jitter within a band). |
+| `debug` | Every meaningful changed sample without the routine cooldown (still deduplicates unchanged observations and ignores sub-GiB capacity jitter within a band). |
 
 All policies ignore timestamp-only changes. No unchanged periodic heartbeat is
 sent: the current status view does not prove an active job. A future correlated
 workflow producer may supply a bounded active-job heartbeat. Progress is compared
 with last delivered status, so a digest includes accumulated change. The durable
 sender records successful send time across restarts. Existing state without a
-send timestamp allows the first changed normal update. Pending payloads survive
-profile/policy changes; retries preserve original ID and presentation. A
-superseded or expired routine observation can be discarded without advancing
-last-delivered status; a fresh important observation takes precedence. This is
+send timestamp allows the first changed normal update. Important pending sampled transitions survive profile/policy changes; retries
+preserve original ID and presentation. A routine pending observation is
+discarded if expired, meaningfully superseded (including a return to the last
+delivered value), or switched to quiet mode, without advancing last-delivered
+status. A newer eligible sample replaces it; identical fresh retries retain
+their original payload. This never affects the explicit urgent event ledger. This is
 sampled-state coalescing, not a guaranteed event ledger: intermediate changes
 between observations may not be seen. Failure/outage and recovery are delivered
 on observed transitions; repeated unchanged failures are not spammed.
@@ -200,6 +202,23 @@ on observed transitions; repeated unchanged failures are not spammed.
 For example, verbose but quiet:
 
     ansible-playbook -K ansible/playbooks/quietmesh-notify.yml -e quietmesh_notify_profile=verbose -e quietmesh_notify_policy=quiet
+
+Set the ordinary progress interval to an integer between 15 and 30 minutes:
+
+    ansible-playbook -K ansible/playbooks/quietmesh-notify.yml -e quietmesh_notify_progress_minutes=30
+
+The default is unchanged. The interval does not affect immediate transitions,
+explicit urgent delivery, or sampling frequency. Read-only diagnostics expose
+the evaluated interval and pending disposition. For non-default deployments,
+pass the same policy and interval to the diagnostic CLI, e.g.:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py diagnose normal 30
+
+The standard acceptance helper reports the default normal/15-minute diagnostic
+view, not the deployed custom arguments. After applying, the isolated policy
+fixture needs no phone check or network:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-policy
 
 For troubleshooting, pass `-e quietmesh_notify_policy=debug`. The default
 normal/concise combination is recommended for overnight recovery. Persist

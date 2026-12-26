@@ -20,6 +20,7 @@
           - ansible_connection == 'local'
           - (quietmesh_notify_profile | default('concise')) in ['concise', 'detailed', 'verbose', 'json', 'debug']
           - (quietmesh_notify_policy | default('normal')) in ['normal', 'quiet', 'debug']
+          - (quietmesh_notify_progress_minutes | default(15) | string) is match('^(1[5-9]|2[0-9]|30)$')
 
     - name: Trigger state automount
       ansible.builtin.command: /usr/bin/stat /srv/storage/state/services
@@ -138,6 +139,7 @@
         group: root
         mode: "{{ item.mode }}"
       loop:
+        - {src: notification_policy.py, dest: notification_policy.py, mode: '0644'}
         - {src: notification_source.py, dest: notification_source.py, mode: '0644'}
         - {src: notification_receipts.py, dest: notification_receipts.py, mode: '0644'}
         - {src: notification_core.py, dest: notification_core.py, mode: '0644'}

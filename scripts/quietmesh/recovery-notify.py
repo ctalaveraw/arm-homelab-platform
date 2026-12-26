@@ -19,6 +19,7 @@ from pathlib import Path
 # module installed alongside this root-owned script, never the working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notification_core as core
+import notification_policy as cadence
 import notification_receipts as receipts
 import notification_source as sources
 
@@ -251,8 +252,7 @@ def effective(data, current):
 
 PROFILES = core.PROFILES
 PRIORITIES = {"debug": 1, "info": 4, "warning": 6, "error": 8, "critical": 10}
-POLICIES = ("normal", "quiet", "debug")
-PROGRESS_INTERVAL = 15 * 60
+POLICIES = cadence.POLICIES
 PHASE_LABELS = {
     "census_required": "Census needed",
     "historical_byte_match": "Historical byte matches",
@@ -457,17 +457,11 @@ def meaningful_change(value, previous):
     return value.get("capacity", {}).get("preview_count") != previous.get("capacity", {}).get("preview_count")
 
 
-def should_notify(changed, important, current, last_sent_at, policy):
-    """Generic cadence gate: presentation and producer are independent."""
-    if policy not in POLICIES:
-        raise ValueError("unknown notification policy")
-    if not changed:
-        return False
-    if important or policy == "debug":
-        return True
-    if policy == "quiet":
-        return False
-    return last_sent_at is None or current - last_sent_at >= PROGRESS_INTERVAL
+def should_notify(changed, important, current, last_sent_at, policy, minutes=cadence.DEFAULT_MINUTES):
+    """Compatibility wrapper around the provider-neutral policy decision."""
+    return cadence.decision(changed, important, current, last_sent_at, policy, minutes) in (
+        "immediate", "routine_eligible",
+    )
 
 
 def read_effective(sample_path, current):
@@ -478,18 +472,21 @@ def read_effective(sample_path, current):
         return {}, {"state": "unavailable"}
 
 
-def stale_routine(pending, last, current, value):
-    """Only discard superseded routine observations; never explicit urgent events."""
-    if important_transition(pending["value"], last):
-        return False
-    event = pending.get("event", {})
-    times = event.get("observed_at", {})
+def pending_status_decision(pending, last, current, value, policy):
+    """Never discard explicit events; this is the separate sampled-status slot."""
+    important = important_transition(pending["value"], last)
+    if important:
+        return cadence.pending_decision(True, False, False, policy)
+    times = pending.get("event", {}).get("observed_at", {})
     # Legacy entries lack source time; do not invent their observation age.
     stale = bool(times) and any(not -5 <= current - timestamp(t) <= MAX_AGE for t in times.values())
-    return stale or important_transition(value, pending["value"])
+    superseded = meaningful_change(value, pending["value"]) or important_transition(value, pending["value"])
+    return cadence.pending_decision(important, stale, superseded, policy)
 
 
-def reconcile(state_path, sample_path, current, send, profile="concise", policy="normal"):
+def reconcile(state_path, sample_path, current, send, profile="concise", policy="normal",
+              minutes=cadence.DEFAULT_MINUTES):
+    cadence.interval_seconds(minutes)
     if policy not in POLICIES:
         raise ValueError("unknown notification policy")
     if profile not in PROFILES:
@@ -500,7 +497,8 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
         state = {"last": None, "pending": None}
     delivered = False
     data, value = read_effective(sample_path, current)
-    if state["pending"] is not None and stale_routine(state["pending"], state["last"], current, value):
+    if (state["pending"] is not None
+            and pending_status_decision(state["pending"], state["last"], current, value, policy) != "retry_pending"):
         # Don't advance last-delivered state for an unsent observation.
         state["pending"] = None
         write_json(state_path, state, 0o600)
@@ -516,7 +514,7 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
         write_json(state_path, state, 0o600)
     important = important_transition(value, state["last"])
     if not should_notify(meaningful_change(value, state["last"]) or important, important,
-                         current, state.get("last_sent_at"), policy):
+                         current, state.get("last_sent_at"), policy, minutes):
         return delivered
     event = notification_event(value, data, state["last"], current)
     payload = render_event(event, profile)
@@ -541,13 +539,14 @@ def preview(profile):
     print(json.dumps({"event": event, "payload": render_event(event, profile)}, indent=2))
 
 
-def diagnose(state_path, sample_path, event_path, current, policy="normal"):
+def diagnose(state_path, sample_path, event_path, current, policy="normal", minutes=cadence.DEFAULT_MINUTES):
     """Redacted diagnostics only: no credentials, payloads, IDs or state writes."""
     if policy not in POLICIES:
         raise ValueError("invalid notification policy")
     data, value = read_effective(sample_path, current)
     report = {"feed": value["state"], "policy": policy,
-              "explicit_events": core.inspect(event_path)}
+              "explicit_events": core.inspect(event_path),
+              "progress_interval_seconds": cadence.interval_seconds(minutes)}
     sampled = data.get("sampled_at")
     if type(sampled) in (float, int):
         report["sample_age_seconds"] = round(current - sampled)
@@ -564,12 +563,14 @@ def diagnose(state_path, sample_path, event_path, current, policy="normal"):
     report["status_last_accepted_age_seconds"] = round(current - age) if type(age) in (float, int) else None
     important = important_transition(value, state["last"])
     changed = meaningful_change(value, state["last"]) or important
+    pending_decision = (
+        pending_status_decision(pending, state["last"], current, value, policy)
+        if pending is not None else None
+    )
+    report["status_pending_decision"] = pending_decision
     report["status_decision"] = (
-        "retry_pending" if pending is not None and not stale_routine(pending, state["last"], current, value)
-        else "immediate" if important
-        else "unchanged" if not changed
-        else "routine_eligible" if should_notify(changed, important, current, age, policy)
-        else "routine_suppressed"
+        "retry_pending" if pending_decision == "retry_pending"
+        else cadence.decision(changed, important, current, age, policy, minutes)
     )
     return report
 
@@ -679,7 +680,8 @@ def source_self_test():
 
 
 
-def sender(profile="concise", policy="normal"):
+def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES):
+    cadence.interval_seconds(minutes)
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
     token = (creds / "token").read_text().removesuffix("\n")
@@ -693,7 +695,7 @@ def sender(profile="concise", policy="normal"):
     if outcome == "accepted":
         print("Explicit notification: provider accepted")
         return
-    changed = reconcile(STATE, SAMPLE, current, post, profile, policy)
+    changed = reconcile(STATE, SAMPLE, current, post, profile, policy, minutes)
     print("Recovery notification:", "delivered" if changed else "unchanged")
 
 
@@ -701,6 +703,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
             sample()
+        elif sys.argv[1:] == ["policy-self-test"]:
+            cadence.self_test()
         elif sys.argv[1:] == ["source-self-test"]:
             source_self_test()
         elif len(sys.argv) in (2, 3) and sys.argv[1] == "enqueue-receipt-test":
@@ -725,29 +729,29 @@ if __name__ == "__main__":
             require_state_mount()
             core.retry_exhausted(EVENTS, sys.argv[2], now())
             print("Explicit notification: retry queued")
-        elif len(sys.argv) in (2, 3) and sys.argv[1] in ("enqueue", "enqueue-test", "diagnose"):
-            if sys.argv[1] == "diagnose":
-                policy = sys.argv[2] if len(sys.argv) == 3 else "normal"
-                print(json.dumps(diagnose(STATE, SAMPLE, EVENTS, now(), policy), indent=2))
-            else:
-                profile = sys.argv[2] if len(sys.argv) == 3 else "concise"
-                event = (test_event(now()) if sys.argv[1] == "enqueue-test"
-                         else core.load_event(sys.stdin.buffer.read(core.MAX_EVENT_BYTES + 1)))
-                enqueue_event(event, profile)
-        elif len(sys.argv) in (2, 3, 4) and sys.argv[1] in ("send", "preview"):
+        elif len(sys.argv) in (2, 3, 4) and sys.argv[1] == "diagnose":
+            policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
+            minutes = int(sys.argv[3]) if len(sys.argv) == 4 else cadence.DEFAULT_MINUTES
+            print(json.dumps(diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes), indent=2))
+        elif len(sys.argv) in (2, 3) and sys.argv[1] in ("enqueue", "enqueue-test"):
+            profile = sys.argv[2] if len(sys.argv) == 3 else "concise"
+            event = (test_event(now()) if sys.argv[1] == "enqueue-test"
+                     else core.load_event(sys.stdin.buffer.read(core.MAX_EVENT_BYTES + 1)))
+            enqueue_event(event, profile)
+        elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] in ("send", "preview"):
             profile = sys.argv[2] if len(sys.argv) >= 3 else "concise"
-            policy = sys.argv[3] if len(sys.argv) == 4 else "normal"
+            policy = sys.argv[3] if len(sys.argv) >= 4 else "normal"
             if profile not in PROFILES:
                 raise ValueError("invalid profile")
             if sys.argv[1] == "send":
-                sender(profile, policy)
+                sender(profile, policy, int(sys.argv[4]) if len(sys.argv) == 5 else cadence.DEFAULT_MINUTES)
             else:
-                if len(sys.argv) == 4:
+                if len(sys.argv) >= 4:
                     raise ValueError("preview does not accept policy")
                 preview(profile)
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
