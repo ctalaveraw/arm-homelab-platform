@@ -32,6 +32,36 @@
         - notification_storage_layout.py
         - notification_recovery_backup.py
         - notification_operational_evidence.py
+        - notification_checkpoint_review.py
+    - name: Require exact independently reviewed checkpoint digest before activation
+      ansible.builtin.assert:
+        that:
+          - (quietmesh_notify_backup_manifest_sha256 | default('')) is match('^[a-f0-9]{64}$')
+      when: quietmesh_notify_backup_activate | default(false) | bool
+    - name: Revalidate mounted independent target and exact checkpoint
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -IB
+          - /usr/local/libexec/notification_operational_evidence.py
+          - verify-checkpoint
+          - "{{ quietmesh_notify_backup_mount }}"
+          - "{{ quietmesh_notify_backup_uuid }}"
+          - "{{ quietmesh_notify_backup_manifest_sha256 }}"
+      changed_when: false
+      when: quietmesh_notify_backup_activate | default(false) | bool
+    - name: Review full checkpoint semantic coherence before enabling recurring backup
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -IB
+          - /usr/local/libexec/notification_checkpoint_review.py
+          - >-
+            {{ quietmesh_notify_backup_mount ~ '/quietmesh-notify/checkpoint-' ~
+            quietmesh_notify_backup_manifest_sha256 }}
+          - "{{ quietmesh_notify_backup_manifest_sha256 }}"
+      changed_when: false
+      when: quietmesh_notify_backup_activate | default(false) | bool
     - name: Install opt-in backup units
       ansible.builtin.template:
         src: "{{ playbook_dir }}/../templates/{{ item }}.j2"
