@@ -9,8 +9,10 @@ No external input, credentials, filesystem discovery, or network I/O here.
 import hashlib
 import math
 import sqlite3
+from contextlib import closing
 
 import notification_core as core
+import notification_progress_state as progress_state
 import notification_receipts as receipts
 
 SCHEMA = "quietmesh.notification.source-page.v1"
@@ -132,13 +134,85 @@ def validate_page(page):
     return projected, excluded, after + len(rows), digest
 
 
-def admit_page(path, page, current, profile="concise"):
-    """Admit eligible events and checkpoint source progress in one transaction.
+def paired_fences(events, fences):
+    """Match each eligible terminal event to exactly one explicit attempt fence.
 
-    The exact last committed page can be retried after an ambiguous response.
-    Older or overlapping pages must be reread from the current cursor.
-    A bad row, conflict or capacity error rolls back events AND the cursor.
+    The caller, not these structural checks, authenticates and binds the
+    attempt number. A held/uncertain/action event is never a terminal fence.
     """
+    terminal = {}
+    for event in events:
+        if event["kind"] == "terminal":
+            receipt_id = event["extensions"]["quietmesh.receipt"]["receipt_id"]
+            identity_key = (event["source"], receipt_id)
+            if identity_key in terminal:
+                raise SourceHold("duplicate terminal receipt in page")
+            terminal[identity_key] = event
+    if not isinstance(fences, list) or len(fences) != len(terminal):
+        raise SourceHold("exact terminal fence coverage required")
+    seen = set()
+    for fence in fences:
+        progress_state.validate_fence(fence)
+        identity_key = (fence["source"], fence["receipt_id"])
+        event = terminal.get(identity_key)
+        if (event is None or identity_key in seen or fence["outcome"] != event["state"]
+                or any(fence[name] != event[name] for name in
+                       ("source", "operation_id", "correlation_id", "occurred_at"))):
+            raise SourceHold("terminal fence does not match event")
+        seen.add(identity_key)
+    return sorted(fences, key=lambda item: (item["source"], item["receipt_id"]))
+
+
+def attach_progress(db, path, progress_path):
+    """Only adjacent private rollback-journal databases, never WAL or memory."""
+    if (path.resolve() != path or progress_path.resolve() != progress_path
+            or path.parent != progress_path.parent or path == progress_path):
+        raise SourceHold("paired ledger paths must be distinct and canonical")
+    progress_state.private_file(path)
+    # Initialize or validate the progress schema before attaching; no receipt
+    # or cursor is written by this setup. Refuse non-default journal modes.
+    if db.execute("PRAGMA main.journal_mode").fetchone()[0] != "delete":
+        raise SourceHold("event ledger requires rollback journal")
+    if progress_path.exists():
+        progress_state.private_file(progress_path)
+    with closing(progress_state.connect(progress_path)) as progress_db:
+        if progress_db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+            raise SourceHold("progress ledger requires rollback journal")
+    if path.stat().st_dev != progress_path.stat().st_dev:
+        raise SourceHold("paired ledgers must share one filesystem")
+    db.execute("ATTACH DATABASE ? AS progress", (str(progress_path),))
+    db.execute("PRAGMA progress.synchronous=FULL")
+    if (db.execute("PRAGMA main.journal_mode").fetchone()[0] != "delete"
+            or db.execute("PRAGMA progress.journal_mode").fetchone()[0] != "delete"
+            or db.execute("PRAGMA main.synchronous").fetchone()[0] != 2
+            or db.execute("PRAGMA progress.synchronous").fetchone()[0] != 2):
+        raise SourceHold("paired ledgers require durable rollback journals")
+
+
+def admit_page(path, page, current, profile="concise"):
+    """Existing atomic cursor + event admission, without progress integration."""
+    return _admit_page(path, page, current, profile)
+
+
+def admit_page_with_fences(path, progress_path, page, fences, current, profile="concise"):
+    """Dormant trusted-adapter boundary; caller must hold the common sender lock.
+
+    One attached SQLite rollback-journal transaction commits event admission,
+    cursor and terminal fences together on the same trusted local filesystem.
+    Exact replay binds the explicit attempt fences as well as the source page.
+    No live producer or activation is established here.
+    """
+    if not isinstance(fences, list) or len(fences) > core.MAX_BATCH_EVENTS:
+        raise SourceHold("invalid fence batch")
+    for fence in fences:
+        progress_state.validate_fence(fence)
+    if not path.exists() or path.resolve() != path:
+        raise SourceHold("source ledger unavailable or noncanonical")
+    progress_state.private_file(path)
+    return _admit_page(path, page, current, profile, progress_path=progress_path, fences=fences)
+
+
+def _admit_page(path, page, current, profile, *, progress_path=None, fences=None):
     if profile not in core.PROFILES or not math.isfinite(current):
         raise ValueError("invalid source admission configuration")
     projected, excluded, end, digest = validate_page(page)
@@ -146,22 +220,35 @@ def admit_page(path, page, current, profile="concise"):
         raise SourceHold("source not activated")
     db = core.connect(path)
     try:
+        if fences:
+            attach_progress(db, path, progress_path)
         db.execute("BEGIN IMMEDIATE")
         source, stream = page["source"], page["stream"]
         stored_stream, _, cutoff, position, last_after, last_digest = source_row(db, source)
         if stream != stored_stream:
             raise SourceHold("source stream conflict")
+        events, skipped = receipts.prepare({"schema": receipts.SCHEMA, "receipts": projected},
+                                           current, cutoff)
+        if fences is not None:
+            fences = paired_fences(events, fences)
+            digest = hashlib.sha256(b"quietmesh.notification.fenced-page.v1\0"
+                                    + core.encode([digest, fences]).encode("utf-8")).hexdigest()
         after = page["after_cursor"]
         if after != position:
             if after == last_after and end == position and digest == last_digest:
+                # Revalidate exact fences even after a restore/replay; a missing
+                # fence is a hold, not permission to silently recreate history.
+                for fence in fences or ():
+                    if progress_state.fence_in_transaction(db, fence, current, "progress"):
+                        raise SourceHold("committed terminal fence missing")
                 db.commit()
                 return {"cursor": position, "created": 0, "duplicates": 0,
                         "historical_skipped": 0, "excluded": 0, "replayed": True}
             raise SourceHold("source cursor conflict")
-        events, skipped = receipts.prepare({"schema": receipts.SCHEMA, "receipts": projected},
-                                           current, cutoff)
         prepared = core.prepare_events(events, current, profile)
         result = core.insert_prepared(db, prepared, current, profile)
+        for fence in fences or ():
+            progress_state.fence_in_transaction(db, fence, current, "progress")
         if end != position:
             updated = db.execute(
                 """UPDATE notification_sources SET current_cursor=?,last_after=?,last_digest=?

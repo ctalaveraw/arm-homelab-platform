@@ -85,6 +85,8 @@ def deliver(origin, token, payload):
 
 def failure_category(exc):
     """Redact provider errors without including URL, credential or response."""
+    if isinstance(exc, ProviderOutcomeUnknown):
+        return "Gotify worker outcome unknown; no automatic retry"
     if isinstance(exc, urllib.error.HTTPError):
         return f"HTTP failure (status={exc.code})"
     if isinstance(exc, urllib.error.URLError):

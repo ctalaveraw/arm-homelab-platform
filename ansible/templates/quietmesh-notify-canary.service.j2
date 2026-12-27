@@ -1,0 +1,25 @@
+[Unit]
+Description=QuietMesh manually requested bounded Gotify synthetic canary
+After=network-online.target srv-storage-state.mount gotify.service
+Wants=network-online.target
+RequiresMountsFor=/srv/storage/state
+BindsTo=srv-storage-state.mount
+
+[Service]
+Type=oneshot
+User=quietmesh-notify
+Group=quietmesh-notify
+UMask=0077
+LoadCredential=origin:/srv/storage/state/services/quietmesh-notify/credentials/origin
+LoadCredential=token:/srv/storage/state/services/quietmesh-notify/credentials/token
+ExecStartPre=/usr/bin/bash -c 'test "$(/usr/bin/findmnt -kn -M /srv/storage/state -t ext4 -o LABEL)" = storage_sdcard'
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py bounded-provider-canary
+TimeoutStartSec=30
+Restart=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+InaccessiblePaths=-/run/quietmesh-mcp -/srv/storage/state/services/quietmesh-mcp -/srv/apps/quietmesh-mcp
+ReadWritePaths=/srv/storage/state/services/quietmesh-notify/sender

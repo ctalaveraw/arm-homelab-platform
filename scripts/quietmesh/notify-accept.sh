@@ -3,8 +3,8 @@
 set -euo pipefail
 
 mode=${1:---read-only}
-if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health && "$mode" != --test-provider && "$mode" != --test-wave && "$mode" != --test-lifecycle && "$mode" != --test-readiness && "$mode" != --test-archive && "$mode" != --test-integration && "$mode" != --review-cutover && "$mode" != --test-progress && "$mode" != --test-progress-state ) ]]; then
-    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health|--test-provider|--test-wave|--test-lifecycle|--test-readiness|--test-archive|--test-integration|--review-cutover|--test-progress|--test-progress-state]" >&2
+if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health && "$mode" != --test-provider && "$mode" != --test-wave && "$mode" != --test-lifecycle && "$mode" != --test-readiness && "$mode" != --test-archive && "$mode" != --test-integration && "$mode" != --review-cutover && "$mode" != --test-progress && "$mode" != --test-progress-state && "$mode" != --test-bounded-provider ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health|--test-provider|--test-wave|--test-lifecycle|--test-readiness|--test-archive|--test-integration|--review-cutover|--test-progress|--test-progress-state|--test-bounded-provider]" >&2
     exit 2
 fi
 expected=home-phy-srv-deb-gitops-controller-01
@@ -92,6 +92,25 @@ elif [[ "$mode" == --audit-journal || "$mode" == --init-shadow || "$mode" == --c
     fi
     run_as_sampler /usr/local/libexec/quietmesh-notify-sample "$mode"
 fi
+if [[ "$mode" == --test-bounded-provider ]]; then
+    canary_unit=quietmesh-notify-canary.service
+    canary_fragment=/etc/systemd/system/$canary_unit
+    if ! cmp -s -- "$source_dir/../../ansible/templates/$canary_unit.j2" "$canary_fragment" ||
+        [[ "$(systemctl show "$canary_unit" -p FragmentPath --value)" != "$canary_fragment" ||
+           -n "$(systemctl show "$canary_unit" -p DropInPaths --value)" ||
+           "$(systemctl show "$canary_unit" -p NeedDaemonReload --value)" != no ]]; then
+        echo "HOLD: static canary unit differs from the reviewed checkout or loaded definition" >&2
+        exit 1
+    fi
+    echo "=== Explicit synthetic bounded-provider canary; no sample refresh or queue writes ==="
+    if ! systemctl start quietmesh-notify-canary.service; then
+        echo "HOLD: canary not accepted; outcome may be unknown. Check phone before retrying." >&2
+        systemctl show quietmesh-notify-canary.service --property=Id,Result,ExecMainStatus --no-pager
+        exit 1
+    fi
+    systemctl show quietmesh-notify-canary.service --property=Id,Result,ExecMainStatus --no-pager
+    echo "Check phone for QuietMesh bounded provider test (synthetic only)."
+fi
 if [[ "$mode" == --test-delivery || "$mode" == --test-receipt ]]; then
     echo "=== Refresh observation and queue explicitly synthetic event ==="
     systemctl start quietmesh-notify-sample.service
@@ -121,6 +140,8 @@ if [[ "$mode" == --test-source ]]; then
     echo "PASS controller inspection and isolated source cursor test; no delivery attempted."
 elif [[ "$mode" == --test-progress-state ]]; then
     echo "PASS controller inspection and isolated durable progress state test; no delivery attempted."
+elif [[ "$mode" == --test-bounded-provider ]]; then
+    echo "PASS synthetic canary service; phone receipt requires operator confirmation."
 elif [[ "$mode" == --test-progress ]]; then
     echo "PASS controller inspection and isolated operation progress test; no delivery attempted."
 elif [[ "$mode" == --test-integration || "$mode" == --review-cutover ]]; then
