@@ -26,6 +26,12 @@ if [[ -f tests/test_portable_inventory_providers.py ]]; then
 else
     echo "Inventory and scope suite absent on this earlier reviewed commit; not accepted"
 fi
+if [[ -f tests/test_portable_host_inventory.py ]]; then
+    python3 -B -m unittest discover -s tests -p test_portable_host_inventory.py -v
+    python3 -B -m gateway.portable_entry manifest --registry host-inventory
+else
+    echo 'Host inventory and route disposition suite absent on this earlier reviewed commit; not accepted'
+fi
 python3 -B -m gateway.portable_benchmark --attempts 3
 python3 -B -m gateway.portable_bundle build "$tmp/review.pyz"
 python3 -B -m gateway.portable_bundle verify "$tmp/review.pyz"
