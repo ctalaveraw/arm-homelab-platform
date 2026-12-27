@@ -1,6 +1,7 @@
 """Offline boot evidence and target review boundaries; no service or provider calls."""
 # ruff: noqa: I001
 import copy
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -102,3 +103,32 @@ class OperationalEvidenceTests(unittest.TestCase):
             self.assertEqual(len(data["fences"]), 1)
             self.assertEqual(data["sources"][source][3], 1)
             self.assertEqual(before, (events.read_bytes(), prog.read_bytes()))
+
+            # Exercise the actual independent manifest and paired verifier together.
+            pair_root = root / "pairs"
+            saved = notify.archive.export_pair(events, prog, pair_root)
+            pair = pair_root / saved["archive"]
+            self.assertTrue(notify.archive.verify_pair(pair, rehearse=True)["restore_rehearsed"])
+            destination = root / "independent"
+            destination.mkdir(mode=0o700)
+            stage = destination / ".staging-fixture"
+            stage.mkdir(mode=0o700)
+            files = {}
+            for file in pair.iterdir():
+                name = "pair/" + file.name
+                files[name] = ops.backup.write_item(stage, name, file.read_bytes())
+            for index in range(3):
+                name = f"evidence/fixture-{index}"
+                files[name] = ops.backup.write_item(stage, name, b"fixture")
+            report = ops.backup.finalize(stage, destination, files,
+                                         {"pair_restore_rehearsed": True, "terminal_cursor": 1}, os.geteuid())
+            actual_verify = ops.backup.verify_bundle
+            with patch.object(ops.backup, "target_root", return_value=destination), \
+                    patch.object(ops.backup, "verify_bundle",
+                                 side_effect=lambda path, sha: actual_verify(path, sha, os.geteuid())):
+                checked = ops.verify_checkpoint(root, "fixture", report["manifest_sha256"])
+                self.assertEqual(checked["paired_terminal_events"], 1)
+                self.assertEqual(checked["verified_files"], 6)
+                (destination / report["checkpoint"] / "evidence/fixture-0").write_bytes(b"damaged")
+                with self.assertRaises(ValueError):
+                    ops.verify_checkpoint(root, "fixture", report["manifest_sha256"])
