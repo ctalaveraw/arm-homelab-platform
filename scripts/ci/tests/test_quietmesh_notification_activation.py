@@ -105,6 +105,13 @@ class ActivationTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.poll()
 
+    def test_alternate_cutover_marker_holds(self):
+        with patch.object(notify, "ELIGIBLE_ROOT", self.root), patch.object(notify, "eligible_snapshot") as read:
+            (self.root / "approval.json").write_text("{}")
+            with self.assertRaises(trusted.TrustHold):
+                notify.cutover_snapshot(NOW)
+            read.assert_not_called()
+
     def test_live_poll_failure_does_not_block_existing_delivery(self):
         with (patch.object(notify.activation, "poll", side_effect=trusted.TrustHold("fixture")),
               patch.object(notify.core, "dispatch_burst", return_value={"accepted": 1, "stop": "empty"}) as dispatch):

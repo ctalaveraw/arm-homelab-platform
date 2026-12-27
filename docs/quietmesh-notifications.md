@@ -1300,6 +1300,13 @@ never promoted. This does not activate operation-progress observation or
 dispatch. No new timer, credential, tunnel, or recovery execution is needed.
 Deploying the code alone does not authorize admission.
 
+The companion producer rollout may install a separate inactive admission
+timer and cutover script. Choose **one** admission mechanism. For this sender
+path, do not run `quietmesh-eligible-cutover` or enable
+`quietmesh-eligible-consume.timer`. An existing alternate
+`/var/lib/quietmesh-notification-source/approval.json` is a hold for this
+path; do not remove it to force activation. Reconcile with the operator first.
+
 After an eligible producer has been independently deployed, verify its local
 owner/group/mode, stream identity, exact schema and fresh publication using:
 

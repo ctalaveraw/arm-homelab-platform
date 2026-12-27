@@ -1191,9 +1191,17 @@ def eligible_snapshot(current):
                                         grp.getgrnam("quietmesh-notify").gr_gid, ELIGIBLE_SOURCE, current)
 
 
+def cutover_snapshot(current):
+    # A concurrently developed standalone admission path uses this marker.
+    # Never run two ownership schemes against the same durable source cursor.
+    if (ELIGIBLE_ROOT / "approval.json").exists() or (ELIGIBLE_ROOT / "approval.json").is_symlink():
+        raise trusted_source.TrustHold("alternate source approval exists")
+    return eligible_snapshot(current)
+
+
 def poll_trusted_source(profile):
     try:
-        result = activation.poll(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE, eligible_snapshot, now(), profile)
+        result = activation.poll(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE, cutover_snapshot, now(), profile)
         if result["state"] == "active":
             print("Trusted terminal source:", json.dumps(result, sort_keys=True), flush=True)
     except Exception as exc:  # noqa: BLE001 - source holds must not suppress existing delivery.
@@ -1210,7 +1218,7 @@ def control_trusted_source(action, expected=None):
                         "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), mode],
                        check=True, timeout=30)
 
-    return activation.control(ACTIVATION_ROOT, action, eligible_snapshot, now(),
+    return activation.control(ACTIVATION_ROOT, action, cutover_snapshot, now(),
                               initialize=sender_action, expected=expected)
 
 
@@ -1754,7 +1762,7 @@ if __name__ == "__main__":
             require_state_mount()
             with sender_lock(STATE):
                 print(json.dumps(activation.initialize_source(
-                    ACTIVATION_ROOT, sys.argv[1], EVENTS, PROGRESS_STATE, eligible_snapshot, now()), indent=2))
+                    ACTIVATION_ROOT, sys.argv[1], EVENTS, PROGRESS_STATE, cutover_snapshot, now()), indent=2))
         elif sys.argv[1:] == ["pair-archive-export"]:
             require_state_mount()
             os.umask(0o077)
