@@ -23,3 +23,7 @@ Before a subsequent rename, inventory all references in Ansible, CI, shell,
 systemd, documentation, Python, operator runbooks and the MCP repo; preserve
 old entry points where needed; test both invocation paths and rollback.
 Any runtime migration is a separately cleared maintenance operation.
+
+## Implemented source-document migration
+
+The portable capability review and portable contract acceptance documents now use descriptive canonical filenames. The old paths remain navigation aliases. No deployed path, systemd identity, recovery runner or notification contract changes.
