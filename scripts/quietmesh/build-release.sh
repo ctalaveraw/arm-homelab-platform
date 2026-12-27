@@ -36,6 +36,29 @@ release="$BASE/releases/$revision"
 receipt="$release/.quietmesh-build-receipt"
 expected=$(printf '%s\n%s' "$revision" "$digest")
 
+# No network, native host access, credentials, or service activation.
+# Older sealed releases without any P2 artifacts are still supported.
+portable_check() {
+    local item count=0
+    local files=(gateway/portable.py gateway/portable_linux.py gateway/portable_entry.py config/portable-contract.schema.json)
+    for item in "${files[@]}"; do
+        if [[ -e "$release/$item" || -L "$release/$item" ]]; then
+            [[ -f "$release/$item" && ! -L "$release/$item" ]] || die "Invalid portable artifact: $item"
+            count=$((count + 1))
+        fi
+    done
+    if [[ $count == 0 ]]; then
+        echo "PASS pre-P2 release: portable runtime absent"
+        return
+    fi
+    [[ $count == "${#files[@]}" ]] || die "Incomplete portable runtime"
+    # The inner Bash expands its own positional parameter after privilege drop.
+    # shellcheck disable=SC2016
+    timeout --kill-after=5s 30s runuser -u quietmesh-mcp -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+        /bin/bash -c 'set -euo pipefail; cd "$1"; ulimit -v 262144; exec .venv/bin/python -B -m gateway.portable_entry smoke' _ "$release"
+}
+
+
 # Serialized by the root-owned release parent; no dependency on the live tunnel.
 exec 9>"$BASE/.build.lock"
 flock -n 9 || die "Another QuietMesh build is running"
@@ -47,6 +70,7 @@ if [[ -e $release || -L $release ]]; then
        $(stat -c '%U:%G %a %h' "$receipt") == "root:quietmesh-mcp 640 1" &&
        $(cat "$receipt") == "$expected" ]] || die "Existing release does not match sealed receipt"
     runuser -u quietmesh-mcp -- "$release/.venv/bin/python" -I -c 'import mcp, httpx'
+    portable_check
     echo "PASS already sealed: $revision"
     exit 0
 fi
@@ -120,6 +144,7 @@ test -x scripts/quietmesh-unified
 test ! -w gateway/observations.py
 .venv/bin/python -B -c 'import gateway.unified, gateway.observations'
 VERIFY
+portable_check
 # Receipt is created only after runtime verification.
 [[ ! -e $receipt && ! -L $receipt ]] || die "Unexpected build receipt path"
 printf '%s\n' "$expected" > "$receipt"
