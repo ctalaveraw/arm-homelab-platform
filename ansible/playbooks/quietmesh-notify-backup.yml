@@ -21,13 +21,16 @@
         (quietmesh_notify_backup_mount is defined) or
         (quietmesh_notify_backup_uuid is defined) or
         (quietmesh_notify_backup_activate | default(false) | bool)
-    - name: Install independent backup and receipt audit helper
+    - name: Install independent backup and receipt audit helpers
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../../scripts/quietmesh/notification_recovery_backup.py"
-        dest: /usr/local/libexec/notification_recovery_backup.py
+        src: "{{ playbook_dir }}/../../scripts/quietmesh/{{ item }}"
+        dest: "/usr/local/libexec/{{ item }}"
         owner: root
         group: root
         mode: '0644'
+      loop:
+        - notification_recovery_backup.py
+        - notification_operational_evidence.py
     - name: Install opt-in backup units
       ansible.builtin.template:
         src: "{{ playbook_dir }}/../templates/{{ item }}.j2"
