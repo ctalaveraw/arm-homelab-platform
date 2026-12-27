@@ -64,7 +64,7 @@ def private_dir(path, uid, mode=0o700):
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == mode)
 
 
-def target_root(mount, expected_uuid):
+def target_root(mount, expected_uuid, create=True):
     require(mount.is_absolute() and mount.resolve(strict=True) == mount
             and (Path("/mnt") in mount.parents or Path("/srv/backup") in mount.parents))
     for parent in mount.parents:
@@ -75,9 +75,11 @@ def target_root(mount, expected_uuid):
     require(mount_uuid(mount) == expected_uuid and mount_uuid(Path("/srv/storage/state")) != expected_uuid
             and mount.stat().st_dev != BASE.stat().st_dev)
     destination = mount / "quietmesh-notify"
-    destination.mkdir(mode=0o700, exist_ok=True)
-    private_dir(destination, 0)
-    require(destination.stat().st_dev == mount.stat().st_dev)
+    if create:
+        destination.mkdir(mode=0o700, exist_ok=True)
+    if create or destination.exists() or destination.is_symlink():
+        private_dir(destination, 0)
+        require(destination.stat().st_dev == mount.stat().st_dev)
     return destination
 
 
