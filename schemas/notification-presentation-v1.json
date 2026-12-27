@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:quietmesh:notification:presentation:v1",
+  "title": "QuietMesh notification presentation envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "presentation"],
+  "properties": {
+    "schema": {"const": "quietmesh.notification.presentation.v1"},
+    "presentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "body", "severity"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1},
+        "body": {"type": "string", "minLength": 1},
+        "severity": {"enum": ["debug", "info", "warning", "error", "critical"]}
+      }
+    }
+  }
+}

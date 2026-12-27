@@ -23,6 +23,15 @@ def validate_presentation(value):
     return value
 
 
+class ProviderAcceptanceUnknown(ValueError):
+    """An adapter returned a value instead of the required None acceptance."""
+
+
+def require_acceptance(response):
+    if response is not None:
+        raise ProviderAcceptanceUnknown("notification provider outcome unknown")
+
+
 class DeliveryProvider(Protocol):
     """Single attempt: return only on provider acceptance; raise otherwise.
 

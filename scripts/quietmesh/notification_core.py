@@ -12,7 +12,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable
 
-from notification_provider import SEVERITIES, Presentation
+from notification_provider import SEVERITIES, Presentation, require_acceptance
 
 SCHEMA = "quietmesh.notification.v2"
 MAX_EVENT_BYTES = 16384
@@ -271,7 +271,7 @@ def dispatch_one(path, current, send: Callable[[Presentation], None]):
         db.execute("UPDATE events SET attempts=?,status=?,next_at=? WHERE id=?",
                    (attempts, status, current + min(900, 60 * 2 ** (attempts - 1)), event_id))
         db.commit()
-        send(presentation)
+        require_acceptance(send(presentation))
         db.execute("UPDATE events SET status='accepted',accepted_at=? WHERE id=?", (current, event_id))
         db.commit()
         return "accepted"
