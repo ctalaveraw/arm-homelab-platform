@@ -28,6 +28,7 @@
       loop:
         - {path: "{{ eligible_root }}", owner: root, group: root, mode: '0755'}
         - {path: "{{ eligible_root }}/public", owner: runner, group: quietmesh-notify, mode: '2750'}
+        - {path: "{{ eligible_root }}/progress-private", owner: runner, group: runner, mode: '0700'}
     - name: Provision immutable eligible stream identity once
       ansible.builtin.command:
         argv:
@@ -49,6 +50,29 @@
             finally:
                 os.close(fd)
         creates: "{{ eligible_root }}/stream-id"
+    - name: Inspect sealed progress publisher module
+      ansible.builtin.stat:
+        path: "/srv/apps/quietmesh-mcp/releases/{{ quietmesh_release_sha }}/ops/progress_publish.py"
+      register: quietmesh_progress_module
+    - name: Install progress publisher from the same sealed release when present
+      ansible.builtin.copy:
+        remote_src: true
+        src: "{{ quietmesh_progress_module.stat.path }}"
+        dest: "{{ terminal_lib }}/ops/progress_publish.py"
+        owner: root
+        group: root
+        mode: '0644'
+      when: quietmesh_progress_module.stat.exists
+    - name: Remove stale progress module on deliberate rollback
+      ansible.builtin.file:
+        path: "{{ terminal_lib }}/ops/progress_publish.py"
+        state: absent
+      when: not quietmesh_progress_module.stat.exists
+    - name: Remove stale progress projection on deliberate rollback
+      ansible.builtin.file:
+        path: "{{ eligible_root }}/public/progress.json"
+        state: absent
+      when: not quietmesh_progress_module.stat.exists
     - name: Install separate source publisher from reviewed sealed release
       ansible.builtin.copy:
         remote_src: true
@@ -96,3 +120,4 @@
         name: quietmesh-eligible-source.timer
         state: started
         enabled: true
+
