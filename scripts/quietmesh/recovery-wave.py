@@ -294,8 +294,47 @@ def status_summary(path, unit_state):
     }
 
 
-def capture_preflight():
-    """Foreground preflight, never an upload or vault write."""
+def validate_fresh_receipt(value, approval, material, preflight):
+    require(
+        value.get("ok") is True
+        and value.get("host") == "phy-home-srv-deb-proxmox-01"
+        and value.get("proposal_id") == approval["proposal_id"]
+        and value.get("source_run_id") == fingerprint(approval)
+        and value.get("fresh_source") == material["source"]
+        and value.get("source_identity") == material["identity"]
+        and value.get("source_rehashed") is True
+        and value.get("alias_removed") is True
+        and value.get("qm_config_text_sha256") == preflight["qm_config_text_sha256"]
+        and value.get("capture_authorized") is False
+        and value.get("release_authorized") is False
+        and type(value.get("checked_at")) is int
+        and approval["expires"] - 900 <= value["checked_at"] <= approval["expires"],
+        "fresh source receipt failed",
+    )
+
+
+def validate_pbs_preflight(value, key, material):
+    admission = value["admission"]
+    require(
+        value.get("ok") is True
+        and value.get("host") == "proxmox-backup-server-01"
+        and value.get("proposal_id") == key
+        and value.get("capture_authorized") is False
+        and value.get("release_authorized") is False
+        and admission["work_id"] == material["work_id"]
+        and admission["identity"] == material["identity"]
+        and admission["source"] == material["source"]
+        and admission["fits_at_observation"] is True
+        and admission["bound_bytes"] <= material["max_bound_bytes"]
+        and admission["reservation_state"] == "not_reserved"
+        and admission["execution_authorized"] is False
+        and admission["release_authorized"] is False,
+        "PBS admission receipt failed",
+    )
+
+
+def capture_preflight(*, fresh=False):
+    """Foreground preflight, optionally rehash the exact source; never uploads."""
     run(["sudo", "-v"])
     release = release_path()
     raw = run(["sudo", "-u", "quietmesh-mcp", "--", "/bin/bash", "-c", 'cd "$1" && exec .venv/bin/python -B -m ops.export_recovery_plan /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations', "_", str(release)], stdout=subprocess.PIPE).stdout
@@ -308,9 +347,10 @@ def capture_preflight():
     require(fingerprint(material) == key, "proposal identity")
     rows = [r for r in plan["queue"] if r["work_id"] == material["work_id"]]
     require(len(rows) == 1, "exact row")
-    print("CAPTURE02 preflight only —", material["volume"], "proposal", key)
+    print("CAPTURE02", "fresh source check" if fresh else "preflight only", "—", material["volume"], "proposal", key)
     print("No capture, write window, reservation, or release. Wait for other recovery jobs to finish.")
-    require(input("Type PREFLIGHT to check these two hosts: ") == "PREFLIGHT", "not approved")
+    phrase = "SOURCECHECK" if fresh else "PREFLIGHT"
+    require(input("Type " + phrase + " to check these two hosts: ") == phrase, "not approved")
     with (BASE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(prefix="preflight-", dir=BASE) as directory:
@@ -323,10 +363,32 @@ def capture_preflight():
                 require(pve["ok"] and pve["proposal_id"] == key and pve["host"] == "phy-home-srv-deb-proxmox-01" and pve["capture_authorized"] is False and pve["release_authorized"] is False, "PVE preflight failed")
                 bundle["source"] = pve.pop("source_receipt")
                 pbs = json.loads(remote(path, "pbs", command, json.dumps(bundle).encode()))
-                require(pbs["ok"] and pbs["proposal_id"] == key and pbs["host"] == "proxmox-backup-server-01" and pbs["capture_authorized"] is False and pbs["release_authorized"] is False, "PBS preflight failed")
+                validate_pbs_preflight(pbs, key, material)
                 del bundle["source"]
+                fresh_result = None
+                if fresh:
+                    approval = {
+                        "schema": 1, "action": "capture-source-check",
+                        "proposal_id": key, "release": release.name,
+                        "nonce": secrets.token_hex(16), "expires": int(time.time()) + 900,
+                    }
+                    request = {"approval": approval, "bundle": bundle}
+                    source_command = command.replace(" capture-preflight ", " capture-source-check ")
+                    require(source_command != command, "native source action")
+                    fresh_result = json.loads(remote(path, "pve", source_command, json.dumps(request).encode()))
+                    validate_fresh_receipt(fresh_result, approval, material, pve)
+                    # Recheck PBS native admission after the read. The hosts were not
+                    # locked together; this remains a sample, not a reservation.
+                    native_source = json.loads(remote(path, "pve", command, json.dumps(bundle).encode()))
+                    require(native_source["qm_config_text_sha256"] == pve["qm_config_text_sha256"], "PVE config drift")
+                    bundle["source"] = native_source["source_receipt"]
+                    pbs = json.loads(remote(path, "pbs", command, json.dumps(bundle).encode()))
+                    validate_pbs_preflight(pbs, key, material)
+                    del bundle["source"]
                 receipt = {"proposal_id": key, "release": release.name, "pve": pve, "pbs": pbs, "atomic_cross_host_sample": False, "reservation_state": "not_reserved", "capture_authorized": False, "release_authorized": False}
-                dest = BASE / ("preflight-" + key + "-" + secrets.token_hex(8) + ".json")
+                if fresh_result is not None:
+                    receipt["fresh_source_check"] = fresh_result
+                dest = BASE / (("source-check-" if fresh else "preflight-") + key + "-" + secrets.token_hex(8) + ".json")
                 write(dest, json.dumps(receipt, sort_keys=True).encode())
                 print(json.dumps(receipt, sort_keys=True))
                 print("PASS native preflight; not a capture approval. Receipt:", dest)
@@ -336,18 +398,150 @@ def capture_preflight():
                         subprocess.run([*ssh_base(path, role), "-O", "exit", "root@" + host], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def capture_command(approval, action):
+    stage = "/root/quietmesh-rollout-" + approval["release"]
+    return "cd " + stage + " && " + shlex.join(["/usr/bin/python3", "-B", "-m", "ops.recovery_capture", action])
+
+
+def capture_rows(plan, scope):
+    require(plan["ok"] and plan["inventory_complete"] and plan["release_authorized"] is False and plan["plan_id"] == scope["plan_id"], "capture plan drift")
+    by_id = {row["work_id"]: row for row in plan["queue"]}
+    rows = [by_id[pin["work_id"]] for pin in scope["rows"]]
+    require(len(rows) == len({row["work_id"] for row in rows}) == 30, "capture cohort cardinality")
+    for row, pin in zip(rows, scope["rows"], strict=True):
+        require(row["volume"] == pin["volume"] and row["source_receipt"] == pin["source"] and row["logical_bytes"] == 4194304 and row["vmid"] != 950 and row["operator_phase"] == "admission_observed_recheck_required", "capture row drift")
+        require(all(c.get("comparison") in ("length_mismatch", "digest_mismatch") for c in row["candidates"]), "historical candidate not closed")
+    return rows
+
+
+def capture_pair(path, approval, row, predecessor):
+    request = {"approval": approval, "row": row, "predecessor": predecessor}
+    run_id = fingerprint({"approval": approval, "work_id": row["work_id"]})
+    args = ssh_base(path, "pve")
+    # PVE native process holds both source locks until PBS has independently
+    # verified the exact archive; no credentials or source payload on disk here.
+    with subprocess.Popen([*args, "-o", "BatchMode=yes", "root@" + HOSTS["pve"], capture_command(approval, "source")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as source:
+        try:
+            source.stdin.write(json.dumps(request).encode() + b"\n")
+            source.stdin.flush()
+            # The native source read is bounded by its adapter; SSH must never
+            # silently reconnect to a new principal or host.
+            exported = json.loads(source.stdout.readline(9 * 2**20))
+            require(exported["run_id"] == run_id and exported["receipt"]["source"] == row["source_receipt"], "source transport drift")
+            result = json.loads(remote(path, "pbs", capture_command(approval, "launch"), json.dumps({"request": request, "exported": exported}).encode()))
+            require(result["run_id"] == run_id and result["work_id"] == row["work_id"] and result["request_sha256"] == fingerprint(request) and result["source"] == row["source_receipt"] and result["predecessor"] == predecessor and result["successor"]["count"] == predecessor["count"] + 1 and result["restored"]["disk.img"] == row["source_receipt"] and all(result.get(key) is True for key in ("verified", "protected", "writer_revoked", "vault_read_only", "scratch_removed")) and result["release_authorized"] is False, "PBS capture evidence")
+            source.stdin.write(json.dumps({"run_id": run_id, "pbs_complete": True}).encode() + b"\n")
+            source.stdin.flush()
+            pve = json.loads(source.stdout.readline(65536))
+            require(source.wait(timeout=120) == 0 and pve["run_id"] == run_id and pve["work_id"] == row["work_id"] and pve["source"] == row["source_receipt"] and pve["source_retained"] is True and pve["alias_removed"] is True and pve["release_authorized"] is False, "PVE terminal evidence")
+        finally:
+            if source.poll() is None:
+                source.kill()
+                source.wait()
+    # Controller ledger: exact authenticated native responses, no payload.
+    joined = {"schema": 1, "run_id": run_id, "approval": approval, "request_sha256": fingerprint(request), "pve": pve, "pbs": result, "at": int(time.time()), "release_authorized": False}
+    write(path / (row["work_id"] + ".json"), json.dumps(joined, sort_keys=True).encode())
+    return result["successor"]
+
+
+def capture_worker(path):
+    approval = json.loads(private_read(path / "approval.json", 65536))
+    rows = json.loads(private_read(path / "rows.json", 8 * 2**20))
+    predecessor = json.loads(private_read(path / "predecessor.json", 4096))
+    require([row["work_id"] for row in rows] == approval["work_ids"] and [fingerprint(row) for row in rows] == approval["row_sha256"], "capture approval changed")
+    require(fingerprint(approval) == path.name.removeprefix("capture-"), "capture run identity")
+    with (BASE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            remote(path, "pbs", capture_command(approval, "install-fence"))
+            for row in rows:
+                require(time.time() < approval["expires"], "capture approval expired")
+                note(path, {"phase": "capture", "work_id": row["work_id"], "state": "submitted"})
+                try:
+                    predecessor = capture_pair(path, approval, row, predecessor)
+                except Exception:  # noqa: BLE001 - record uncertain native termination
+                    # An interrupted or rejected pair may already have a PBS
+                    # point. Record uncertainty, never invent cleanup or retry.
+                    work_id = row["work_id"]
+                    if not (path / (work_id + ".json")).exists():
+                        hold = {"schema": 1, "run_id": fingerprint({"approval": approval, "work_id": work_id}), "work_id": work_id, "approval_sha256": fingerprint(approval), "row_sha256": fingerprint(row), "at": int(time.time()), "state": "uncertain", "release_authorized": False}
+                        write(path / (work_id + ".hold.json"), json.dumps(hold, sort_keys=True).encode())
+                        subprocess.run(["/usr/local/sbin/quietmesh-terminal-receipts", "import-capture-hold", path.name.removeprefix("capture-") + ":" + work_id], check=False)
+                    note(path, {"phase": "capture", "work_id": work_id, "state": "held", "release_authorized": False})
+                    raise RuntimeError("capture held; reconcile native intent and fence; no retry") from None
+                note(path, {"phase": "capture", "work_id": row["work_id"], "state": "accepted", "release_authorized": False})
+                result = subprocess.run(["/usr/local/sbin/quietmesh-terminal-receipts", "import-capture", path.name.removeprefix("capture-") + ":" + row["work_id"]], check=False)
+                require(result.returncode == 0, "terminal publication held; do not repeat capture")
+            write(path / "complete", b"complete\n")
+        finally:
+            for role, host in HOSTS.items():
+                subprocess.run([*ssh_base(path, role), "-O", "exit", "root@" + host], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def capture_start(action, canary_id):
+    run(["sudo", "-v"])
+    release = release_path()
+    scope = json.loads(run(["sudo", "-u", "quietmesh-mcp", "cat", str(release / "config/recovery-capture02.json")], stdout=subprocess.PIPE).stdout)
+    require(len(scope["rows"]) == 30, "capture scope")
+    if action == "capture-canary":
+        require(canary_id is None, "unexpected canary id")
+        plan = json.loads(run(["sudo", "-u", "quietmesh-mcp", "--", "/bin/bash", "-c", 'cd "$1" && exec .venv/bin/python -B -m ops.export_recovery_plan /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations', "_", str(release)], stdout=subprocess.PIPE).stdout)
+        all_rows = capture_rows(plan, scope)
+        predecessor = scope["baseline"]
+        rows = all_rows[:1]
+        canary_receipt = None
+    else:
+        require(canary_id and re.fullmatch(r"[a-f0-9]{64}", canary_id), "accepted canary run ID required")
+        prior = BASE / ("capture-" + canary_id)
+        require(private_read(prior / "complete", 64) == b"complete\n", "canary incomplete")
+        all_rows = json.loads(private_read(prior / "all-rows.json", 8 * 2**20))
+        prior_approval = json.loads(private_read(prior / "approval.json", 65536))
+        require(prior_approval["action"] == "capture02-canary" and prior_approval["release"] == release.name, "canary release changed")
+        require([r["work_id"] for r in all_rows] == [r["work_id"] for r in scope["rows"]], "cohort drift")
+        joined = json.loads(private_read(prior / (all_rows[0]["work_id"] + ".json"), 65536))
+        require(joined["pve"]["source_retained"] is True and joined["pbs"]["verified"] is True and joined["pbs"]["protected"] is True and joined["pbs"]["vault_read_only"] is True, "canary native acceptance")
+        predecessor = joined["pbs"]["successor"]
+        canary_receipt = fingerprint(joined["pbs"])
+        rows = all_rows[1:]
+    print("CAPTURE02", len(rows), "exact 4MiB volumes; serial only; source retained; no release")
+    for row in rows:
+        print(row["volume"], row["work_id"][:12])
+    phrase = "CAPTURE02-CANARY" if action == "capture-canary" else "CAPTURE02-COHORT " + canary_receipt[:16]
+    if canary_receipt:
+        print("Independently review canary evidence before approving the cohort.")
+    require(input("Type " + phrase + " to authorize these writes with no competing jobs: ") == phrase, "not approved")
+    approval = {"schema": 1, "action": "capture02-canary" if canary_receipt is None else "capture02-cohort", "release": release.name, "work_ids": [row["work_id"] for row in rows], "row_sha256": [fingerprint(row) for row in rows], "nonce": secrets.token_hex(16), "expires": int(time.time()) + 43200, "canary_receipt": canary_receipt}
+    path = BASE / ("capture-" + fingerprint(approval))
+    path.mkdir(mode=0o700)
+    for name, value in (("approval", approval), ("rows", rows), ("all-rows", all_rows), ("predecessor", predecessor)):
+        write(path / (name + ".json"), json.dumps(value, sort_keys=True).encode())
+    shutil.copyfile(__file__, path / "runner.py")
+    connect(path)
+    unit = "quietmesh-capture02-" + fingerprint(approval)[:32]
+    run(["sudo", "systemd-run", "--unit", unit, "--uid=runner", "--gid=runner", "--property=UMask=0077", "--collect", "/usr/bin/python3", str(path / "runner.py"), "capture-worker", fingerprint(approval)])
+    print("Run ID:", fingerprint(approval))
+    print("Monitor: sudo journalctl -fu " + unit)
+
+
 def main():
     os.umask(0o077)
     require(socket.gethostname() == "home-phy-srv-deb-gitops-controller-01" and pwd.getpwuid(os.getuid()).pw_name == "runner", "R5C runner required")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "resume", "status", "summary", "pause", "worker", "capture-preflight"))
+    parser.add_argument("action", choices=("run", "resume", "status", "summary", "pause", "worker", "capture-preflight", "capture-source-check", "capture-canary", "capture-cohort", "capture-worker"))
     parser.add_argument("run_id", nargs="?")
     args = parser.parse_args()
     BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
     require(BASE.resolve() == BASE and BASE.stat().st_uid == os.getuid() and not BASE.stat().st_mode & 0o077, "controller state path")
-    if args.action == "capture-preflight":
+    if args.action in ("capture-canary", "capture-cohort"):
+        capture_start(args.action, args.run_id)
+        return
+    if args.action == "capture-worker":
+        require(args.run_id and re.fullmatch(r"[a-f0-9]{64}", args.run_id), "capture run identity")
+        capture_worker(BASE / ("capture-" + args.run_id))
+        return
+    if args.action in ("capture-preflight", "capture-source-check"):
         require(not args.run_id, "unexpected run id")
-        capture_preflight()
+        capture_preflight(fresh=args.action == "capture-source-check")
         return
     if args.action == "run":
         require(not args.run_id, "unexpected run id")

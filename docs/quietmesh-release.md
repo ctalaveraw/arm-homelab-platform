@@ -187,3 +187,27 @@ stop and reconcile; do not retry by weakening the guards.
 ### Optional recovery notifications
 
 See [QuietMesh recovery notifications](quietmesh-notifications.md) for the independent controller-only Gotify service. No native rollout is required.
+
+### CAPTURE02 source-check integration (paired P0 candidate)
+
+After the matching MCP native release is deployed and independently reviewed,
+the controller operator may explicitly run
+`python3 scripts/quietmesh/recovery-wave.py capture-source-check` from
+`/srv/platform` and type `SOURCECHECK`. It first runs the existing exact
+preflight, performs a bounded fresh kernel-read-only source check, rechecks
+PBS admission, and stores a private non-authorizing receipt. Do not run while
+another recovery operation is active. No backup, reservation, writer token,
+maintenance window or release is created. This still is not the capture writer.
+
+### CAPTURE02 operator-only rollout and execution
+
+The paired MCP release adds native capture modules, a pinned 30-row scope and a
+terminal producer. A full native rollout is required to stage those modules;
+staging alone neither installs the PBS fence nor opens the vault. After storage
+QA confirms the 89-point predecessor still holds and no competing manual wave
+is running, use the existing local controller recovery-wave helper with
+`capture-canary`. It prints the exact scope and asks for explicit approval.
+After independent canary acceptance, `capture-cohort <canary-run-id>` approves
+the other 29 rows as a separate serial job. A changed predecessor or incomplete
+item stops the wave. Do not use these commands against a catalog advanced by
+MANUAL02 without a new reviewed scope. No source release is implemented.

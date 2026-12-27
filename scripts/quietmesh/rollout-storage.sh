@@ -16,6 +16,16 @@ fi
 cd /srv/platform
 [[ -z $(git status --porcelain) ]] || die "Platform checkout modified"
 sudo -v
+# Do not replace the producer or staged native adapters during an active capture.
+state=/home/runner/.local/state/quietmesh-recovery
+if [[ -d "$state" && ! -L "$state" ]]; then
+    exec 9>>"$state/lock"
+    if [[ $gateway_only == no ]]; then
+        flock -n 9 || die "Native recovery lane busy; retry when idle"
+    elif systemctl list-units 'quietmesh-capture02-*.service' --state=running,activating --no-legend | grep -q .; then
+        die "Capture active; defer controller activation"
+    fi
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 python3 - "$revision" "$archive" "$digest" "$uv" "$evidence" >"$work/deploy.json" <<'PY'
@@ -33,7 +43,7 @@ if [[ $gateway_only == yes ]]; then
     previous=$(sudo cat /run/quietmesh-mcp/release)
     [[ $previous =~ ^/srv/apps/quietmesh-mcp/releases/[a-f0-9]{40}$ ]] || die "Invalid active release"
     # Only skip native deployment if every staged native artifact is identical.
-    for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-host-observer-lvm scripts/configure-pbs-audit ops/recovery_operator.py ops/recovery_engine.py ops/recovery_wave.py config/recovery-compare02.json; do
+    for item in ops/host_observe.py scripts/upgrade-host-observer scripts/enable-host-observer-lvm scripts/configure-pbs-audit ops/recovery_operator.py ops/recovery_engine.py ops/recovery_wave.py config/recovery-compare02.json ops/recovery_capture.py ops/capture_fence.py config/recovery-capture02.json; do
         sudo cmp -s "$previous/$item" "$release/$item" || die "Native artifact changed or missing: $item; full rollout required"
     done
     echo "PASS native artifacts identical; gateway-only activation"
@@ -58,6 +68,13 @@ if sudo test -f "$release/ops/recovery_wave.py"; then
     # shellcheck disable=SC2024
     sudo -u quietmesh-mcp cat "$release/config/recovery-compare02.json" >"$work/recovery-compare02.json"
     wave_files=(recovery_wave.py recovery-compare02.json)
+    if sudo test -f "$release/ops/recovery_capture.py"; then
+        for item in ops/recovery_capture.py ops/capture_fence.py config/recovery-capture02.json; do
+            # shellcheck disable=SC2024
+            sudo -u quietmesh-mcp cat "$release/$item" >"$work/${item##*/}"
+            wave_files+=("${item##*/}")
+        done
+    fi
 fi
 (cd "$work"; sha256sum host_observe.py upgrade-host-observer enable-host-observer-lvm configure-pbs-audit "${operator_files[@]}" "${wave_files[@]}" > SHA256SUMS)
 source_digest=$(sha256sum "$work/host_observe.py" | cut -d' ' -f1)
@@ -104,6 +121,9 @@ for role in pve pbs; do
     fi
     if (( ${#wave_files[@]} )); then
         stage_operator+=" && chmod 0600 recovery-compare02.json && install -m 0600 recovery_wave.py ops/ && cmp recovery_wave.py ops/recovery_wave.py && python3 -B -m ops.recovery_wave --help >/dev/null && echo 'PASS COMPARE02 wave runner staged (not executed)'"
+    fi
+    if [[ -f "$work/recovery_capture.py" ]]; then
+        stage_operator+=" && chmod 0600 recovery-capture02.json && install -m 0600 recovery_capture.py capture_fence.py ops/ && cmp recovery_capture.py ops/recovery_capture.py && cmp capture_fence.py ops/capture_fence.py && python3 -B -m ops.recovery_capture --help >/dev/null && echo 'PASS CAPTURE02 writer staged (not executed)'"
     fi
     if [[ $role == pbs ]]; then
         ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && sha256sum -c SHA256SUMS && bash configure-pbs-audit --provision-vault-audit"

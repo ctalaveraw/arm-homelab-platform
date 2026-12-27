@@ -20,7 +20,7 @@ SPEC.loader.exec_module(wave)
 
 class CapturePreflightTests(unittest.TestCase):
     def test_private_receipt_transport_and_no_authority(self):
-        material = {"work_id": "a" * 64, "volume": "vmdata-bulk:vm-100-disk-2"}
+        material = {"work_id": "a" * 64, "volume": "vmdata-bulk:vm-100-disk-2", "identity": {"lv_uuid": "fixture"}, "source": {"bytes": 4194304, "sha256": "b" * 64}, "max_bound_bytes": 10}
         key = wave.fingerprint(material)
         plan = {
             "ok": True,
@@ -33,7 +33,7 @@ class CapturePreflightTests(unittest.TestCase):
         source = {"chunks": ["private-chunk-marker"]}
         base_result = {"ok": True, "proposal_id": key, "capture_authorized": False, "release_authorized": False}
         pve = {**base_result, "host": "phy-home-srv-deb-proxmox-01", "source_receipt": source}
-        pbs = {**base_result, "host": "proxmox-backup-server-01"}
+        pbs = {**base_result, "host": "proxmox-backup-server-01", "admission": {**{k: material[k] for k in ("work_id", "identity", "source")}, "fits_at_observation": True, "bound_bytes": 10, "reservation_state": "not_reserved", "execution_authorized": False, "release_authorized": False}}
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             with (
@@ -53,3 +53,4 @@ class CapturePreflightTests(unittest.TestCase):
             self.assertNotIn("private-chunk-marker", output.getvalue())
             self.assertFalse(json.loads(receipt.read_text())["capture_authorized"])
             self.assertEqual(json.loads(receipt.read_text())["reservation_state"], "not_reserved")
+
