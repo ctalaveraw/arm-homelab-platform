@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily opt-in independent QuietMesh checkpoint
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=false
+Unit=quietmesh-notify-backup.service
+
+[Install]
+WantedBy=timers.target
