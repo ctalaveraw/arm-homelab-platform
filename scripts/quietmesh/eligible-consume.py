@@ -4,8 +4,8 @@ import importlib.util
 import json
 import os
 import pwd
-import sys
 import subprocess
+import sys
 import time
 from pathlib import Path
 
