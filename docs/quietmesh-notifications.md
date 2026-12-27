@@ -1081,3 +1081,44 @@ existing `--test-progress-state` acceptance now rehearses retirement and
 progress archive/restore in the disposable fixture. No production archive or
 progress store is created by deployment. Future actual producer and provider
 integration remain gated; no timer/provider or sampled policy change here.
+
+### Serialized progress dispatch and source readiness (isolated)
+
+The provider-neutral `dispatch_one` primitive now closes the local
+claim-versus-terminal-fence/retirement race. It commits a bounded claim before
+transport, acquires the same SQLite write transaction used by all progress
+mutations, rechecks exact token, scope, latest observation, fence, retirement,
+current policy and freshness, then holds that write transaction through a
+single provider call and accepted baseline settlement. A fence/retirement
+committed before the transaction prevents the call; one arriving while the
+provider call is underway cannot retract that external request. Contending
+writers may time out and must retry their own authenticated mutation rather
+than bypass the lock. No network or provider callback is run on a missing or
+ineligible pending state. The result is a redacted state, not a receipt.
+
+A provider must use bounded I/O, return None only on acceptance, avoid
+internal retries and never re-enter progress mutations. At least 20 seconds
+of the 30-second claim window must remain on both wall and monotonic clocks
+before dispatch. Late return, backwards clock, provider exceptions, or
+non-contract return do not advance accepted state. Retry attempts persisted
+before transport are retained; a lost acknowledgement or failed commit may
+lead to a duplicate on later retry. The primitive cannot forcibly cancel an
+arbitrary blocking provider callback; before real activation the adapter must
+prove an overall bounded execution time, and controller scheduling must
+serialize with the existing event/status sender. No claim of exactly-once
+delivery, device receipt, or global provider ordering.
+
+The deployed diagnostic exposes a dormant progress-dispatch posture,
+`producer_contract_eligible=false`, `activation_authorized=false`, and
+`live_dispatch_enabled=false`. No production caller invokes the new primitive,
+no new provider credentials or timer changes, and no source is activated.
+
+The parent P0 capture02 terminal publisher has accepted and uncertain paired
+receipt shapes, but its v1 journal projection explicitly remains
+delivery-ineligible. A consumer fixture verifies both shapes under the
+existing shadow continuity contract: reported clear checks are observations,
+uncertain remains uncertain, neither is admitted. A separate reviewed
+trusted producer projection, exact cutoff and owner activation are required.
+The existing `--test-progress-state` fixture now uses an in-memory mock
+provider to rehearse ambiguous acceptance/backoff and exact settlement, with
+no network or production delivery.

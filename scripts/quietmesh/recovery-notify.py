@@ -1391,7 +1391,25 @@ def progress_state_self_test():
                 or not restored["restore_rehearsed"] or restored["production_restore"]):
             raise ValueError("progress archive fixture failed")
 
-    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing, retry, retirement and archive restore; no delivery attempted")
+        # A second isolated scope exercises the serialized transport boundary.
+        dispatch_sample = dict(second, operation_id="copy-three")
+        progress_state.queue(path, dispatch_sample, current + 61)
+        sent = []
+        def ambiguous(presentation):
+            sent.append(presentation)
+            raise TimeoutError("fixture provider acknowledgement lost")
+        if progress_state.dispatch_one(path, ambiguous, lambda: current + 61, lambda: 100) != "provider_outcome_unknown":
+            raise ValueError("progress ambiguous provider fixture failed")
+        if progress_state.dispatch_one(path, sent.append, lambda: current + 120, lambda: 100) != "no_ready":
+            raise ValueError("progress durable retry window fixture failed")
+        if (progress_state.dispatch_one(path, sent.append, lambda: current + 121, lambda: 100) != "accepted"
+                or len(sent) != 2 or sent[0] != sent[1]):
+            raise ValueError("progress serialized provider fixture failed")
+        readiness = progress_state.dispatch_readiness(progress_state.inspect(path))
+        if readiness["live_dispatch_enabled"] or readiness["activation_authorized"]:
+            raise ValueError("progress activation readiness fixture failed")
+
+    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing, retry, retirement, archive restore and serialized mock dispatch; no production delivery attempted")
 
 
 def readiness_self_test():
@@ -1531,9 +1549,11 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["diagnose-deployed"]:
             profile, policy, minutes, milestone = deployed_settings()
             report = diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone, JOURNAL_HEAD)
+            progress_inventory = progress_state.inspect(PROGRESS_STATE)
             print(json.dumps({**report, "settings_source": "loaded_systemd_execstart",
                               "profile": profile, "archive_inventory": archive.inspect(ARCHIVES),
-                              "progress_state_inventory": progress_state.inspect(PROGRESS_STATE),
+                              "progress_state_inventory": progress_inventory,
+                              "progress_dispatch_readiness": progress_state.dispatch_readiness(progress_inventory),
                               "progress_archive_inventory": archive.inspect(PROGRESS_ARCHIVES, "progress")}, indent=2))
         elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
