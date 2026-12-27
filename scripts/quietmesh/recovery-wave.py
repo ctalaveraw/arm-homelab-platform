@@ -12,6 +12,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -414,9 +415,35 @@ def capture_rows(plan, scope):
     return rows
 
 
+def progress_checkpoint(work_id, run_id, completed, evidence_sha):
+    """Best-effort telemetry only; never change the outcome of native recovery."""
+    try:
+        library = "/usr/local/lib/quietmesh-terminal"
+        if library not in sys.path:
+            sys.path.insert(0, library)
+        from ops import progress_publish
+
+        progress_publish.record(progress_publish.ROOT, work_id, run_id, completed, evidence_sha)
+    except Exception:  # noqa: BLE001 - observation must not affect native execution
+        print("Progress checkpoint unavailable; native recovery unchanged", file=sys.stderr, flush=True)
+
+
+def progress_clear(work_id, run_id):
+    try:
+        library = "/usr/local/lib/quietmesh-terminal"
+        if library not in sys.path:
+            sys.path.insert(0, library)
+        from ops import progress_publish
+
+        progress_publish.clear(progress_publish.ROOT, work_id, run_id)
+    except Exception:  # noqa: BLE001 - observation must not affect native execution
+        print("Progress cleanup unavailable; observation expires", file=sys.stderr, flush=True)
+
+
 def capture_pair(path, approval, row, predecessor):
     request = {"approval": approval, "row": row, "predecessor": predecessor}
     run_id = fingerprint({"approval": approval, "work_id": row["work_id"]})
+    progress_checkpoint(row["work_id"], run_id, 0, fingerprint(request))
     args = ssh_base(path, "pve")
     # PVE native process holds both source locks until PBS has independently
     # verified the exact archive; no credentials or source payload on disk here.
@@ -428,8 +455,10 @@ def capture_pair(path, approval, row, predecessor):
             # silently reconnect to a new principal or host.
             exported = json.loads(source.stdout.readline(9 * 2**20))
             require(exported["run_id"] == run_id and exported["receipt"]["source"] == row["source_receipt"], "source transport drift")
+            progress_checkpoint(row["work_id"], run_id, 1, fingerprint(exported["receipt"]))
             result = json.loads(remote(path, "pbs", capture_command(approval, "launch"), json.dumps({"request": request, "exported": exported}).encode()))
             require(result["run_id"] == run_id and result["work_id"] == row["work_id"] and result["request_sha256"] == fingerprint(request) and result["source"] == row["source_receipt"] and result["predecessor"] == predecessor and result["successor"]["count"] == predecessor["count"] + 1 and result["restored"]["disk.img"] == row["source_receipt"] and all(result.get(key) is True for key in ("verified", "protected", "writer_revoked", "vault_read_only", "scratch_removed")) and result["release_authorized"] is False, "PBS capture evidence")
+            progress_checkpoint(row["work_id"], run_id, 2, fingerprint(result))
             source.stdin.write(json.dumps({"run_id": run_id, "pbs_complete": True}).encode() + b"\n")
             source.stdin.flush()
             pve = json.loads(source.stdout.readline(65536))
@@ -441,6 +470,7 @@ def capture_pair(path, approval, row, predecessor):
     # Controller ledger: exact authenticated native responses, no payload.
     joined = {"schema": 1, "run_id": run_id, "approval": approval, "request_sha256": fingerprint(request), "pve": pve, "pbs": result, "at": int(time.time()), "release_authorized": False}
     write(path / (row["work_id"] + ".json"), json.dumps(joined, sort_keys=True).encode())
+    progress_checkpoint(row["work_id"], run_id, 3, fingerprint(joined))
     return result["successor"]
 
 
@@ -468,20 +498,23 @@ def capture_worker(path):
                 require(time.time() < approval["expires"], "capture approval expired")
                 note(path, {"phase": "capture", "work_id": row["work_id"], "state": "submitted"})
                 try:
-                    predecessor = capture_pair(path, approval, row, predecessor)
-                except Exception:  # noqa: BLE001 - record uncertain native termination
-                    # An interrupted or rejected pair may already have a PBS
-                    # point. Record uncertainty, never invent cleanup or retry.
-                    work_id = row["work_id"]
-                    if not (path / (work_id + ".json")).exists():
-                        hold = {"schema": 1, "run_id": fingerprint({"approval": approval, "work_id": work_id}), "work_id": work_id, "approval_sha256": fingerprint(approval), "row_sha256": fingerprint(row), "at": int(time.time()), "state": "uncertain", "release_authorized": False}
-                        write(path / (work_id + ".hold.json"), json.dumps(hold, sort_keys=True).encode())
-                        subprocess.run(["/usr/local/sbin/quietmesh-terminal-receipts", "import-capture-hold", path.name.removeprefix("capture-") + ":" + work_id], check=False)
-                    note(path, {"phase": "capture", "work_id": work_id, "state": "held", "release_authorized": False})
-                    raise RuntimeError("capture held; reconcile native intent and fence; no retry") from None
-                note(path, {"phase": "capture", "work_id": row["work_id"], "state": "accepted", "release_authorized": False})
-                result = subprocess.run(["/usr/local/sbin/quietmesh-terminal-receipts", "import-capture", path.name.removeprefix("capture-") + ":" + row["work_id"]], check=False)
-                require(result.returncode == 0, "terminal publication held; do not repeat capture")
+                    try:
+                        predecessor = capture_pair(path, approval, row, predecessor)
+                    except Exception:  # noqa: BLE001 - record uncertain native termination
+                        # An interrupted or rejected pair may already have a PBS
+                        # point. Record uncertainty, never invent cleanup or retry.
+                        work_id = row["work_id"]
+                        if not (path / (work_id + ".json")).exists():
+                            hold = {"schema": 1, "run_id": fingerprint({"approval": approval, "work_id": work_id}), "work_id": work_id, "approval_sha256": fingerprint(approval), "row_sha256": fingerprint(row), "at": int(time.time()), "state": "uncertain", "release_authorized": False}
+                            write(path / (work_id + ".hold.json"), json.dumps(hold, sort_keys=True).encode())
+                            subprocess.run(["/usr/local/sbin/quietmesh-terminal-receipts", "import-capture-hold", path.name.removeprefix("capture-") + ":" + work_id], check=False)
+                        note(path, {"phase": "capture", "work_id": work_id, "state": "held", "release_authorized": False})
+                        raise RuntimeError("capture held; reconcile native intent and fence; no retry") from None
+                    note(path, {"phase": "capture", "work_id": row["work_id"], "state": "accepted", "release_authorized": False})
+                    result = subprocess.run(["/usr/local/sbin/quietmesh-terminal-receipts", "import-capture", path.name.removeprefix("capture-") + ":" + row["work_id"]], check=False)
+                    require(result.returncode == 0, "terminal publication held; do not repeat capture")
+                finally:
+                    progress_clear(row["work_id"], fingerprint({"approval": approval, "work_id": row["work_id"]}))
             write(path / "complete", b"complete\n")
         finally:
             for role, host in HOSTS.items():
@@ -613,3 +646,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

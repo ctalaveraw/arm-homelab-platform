@@ -43,3 +43,28 @@ the same audit (it returns appended=false). Inspect sender acceptance and verify
 no duplicate event. Test a controller reboot only after active recovery ends.
 If cutover partially fails do not delete approval or reset the ledger; inspect
 and reconcile explicitly.
+
+
+## Wave 11C progress publisher (paired MCP and ARM review)
+
+Use only after storage QA is idle, and only with the reviewed sealed MCP
+release containing `ops/progress_publish.py`. The same playbook installs
+that optional module and private runner-owned slot directory; the existing
+eligible timer publishes the progress heartbeat after the terminal snapshot.
+No new timer or consumer is installed. The future CAPTURE02 controller runner
+records its three actual verified pair checkpoints; it never changes storage
+behavior when telemetry fails. It does not instrument already launched jobs.
+
+After the paired controller rollout and source-only playbook succeed, inspect:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --review-trusted-source
+    sudo bash scripts/quietmesh/notify-accept.sh --review-trusted-progress
+
+The latter requires the separately deployed notification PR93 reader. An
+empty authenticated progress snapshot is correct while no supported worker
+is active. Do not re-prepare the already accepted terminal cutoff or replay
+MANUAL02 merely to test progress. Fresh progress acceptance, dispatch owner
+gate and a correlated phone event are separate QA milestones owned jointly
+with the notification thread. A rollback to an older release removes the
+optional module and public progress projection; do not delete the private
+slot, stream identity, terminal ledger or consumer state.
