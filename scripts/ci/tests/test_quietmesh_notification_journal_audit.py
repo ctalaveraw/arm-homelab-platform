@@ -202,7 +202,7 @@ class JournalReadinessTests(unittest.TestCase):
             with self.subTest(fail_status=fail_status, fail_head=fail_head):
                 log = []
 
-                async def call_tool(name, args):
+                async def call_tool(name, args, log=log, fail_status=fail_status, fail_head=fail_head):
                     log.append(args["view"])
                     if args["view"] == "status":
                         return SimpleNamespace(isError=fail_status, structuredContent=raw())
@@ -213,8 +213,8 @@ class JournalReadinessTests(unittest.TestCase):
 
                 asyncio.run(notify.observe_session(
                     SimpleNamespace(call_tool=call_tool),
-                    lambda v: log.append(v["state"]),
-                    lambda v: log.append(v["state"]),
+                    lambda v, log=log: log.append(v["state"]),
+                    lambda v, log=log: log.append(v["state"]),
                     lambda: None, lambda: NOW))
                 self.assertEqual(log, ["status", "unavailable" if fail_status else "observed",
                                        "terminal_journal", "unavailable" if fail_head else "connected_read_only"])

@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 
 import yaml
-
 from test_quietmesh_notify import notify
 
 ROOT = Path(__file__).resolve().parents[3]
