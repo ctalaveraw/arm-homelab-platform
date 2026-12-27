@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 # The deployment uses Python isolated mode (-I), so import only the sibling
@@ -208,7 +208,7 @@ async def query(publish_status, publish_head):
                               lambda: read_shadow_checkpoint(SHADOW), now)
 
 
-async def query_terminal_journal(previous=None):
+async def query_terminal_journal(previous=None, cutover=False):
     """Explicit diagnostic only; no sample, queue or cursor writes."""
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -229,7 +229,7 @@ async def query_terminal_journal(previous=None):
                 raise journal_audit.AuditHold("terminal journal view unavailable")
             return result.structuredContent
 
-        return await journal_audit.audit_pages(fetch, previous)
+        return await journal_audit.audit_pages(fetch, previous, now if cutover else None)
 
 
 def shadow_file_guard(fd):
@@ -1247,6 +1247,72 @@ def archive_self_test():
     print("PASS isolated ledger export and restore rehearsal; no production writes or delivery")
 
 
+def integration_self_test():
+    """Synthetic lifecycle across source, retry, archive, restore and provider boundary."""
+    current = 1798271000
+    cutoff = dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat()
+    source = "notification.integration-fixture"
+    stream = "synthetic-integration"
+    accepted = receipt_test_batch(current)["receipts"][0]
+    failed = receipt_test_batch(current)["receipts"][0]
+    failed.update(outcome="failed", postcondition="failed", severity="error")
+    held = receipt_test_batch(current)["receipts"][0]
+    held.update(postcondition="unknown")
+    old = receipt_test_batch(current - 60)["receipts"][0]
+    rows = [{"cursor": index, "origin": "native", "delivery_eligible": True, "receipt": item}
+            for index, item in enumerate((old, accepted, failed, held), 1)]
+    rows.append({"cursor": 5, "origin": "historical", "delivery_eligible": False,
+                 "receipt_id": "fixture-historical"})
+    page = {"schema": sources.SCHEMA, "source": source, "stream": stream, "after_cursor": 0, "rows": rows}
+
+    def fail(_presentation):
+        raise OSError("isolated provider failure")
+
+    with tempfile.TemporaryDirectory(prefix="quietmesh-integration-") as directory:
+        root = Path(directory)
+        path = root / "events.sqlite3"
+        sources.activate(path, source, stream, 0, cutoff, current)
+        path.chmod(0o600)
+        first = sources.admit_page(path, page, current)
+        if first != {"created": 3, "duplicates": 0, "cursor": 5, "historical_skipped": 1,
+                     "excluded": 1, "replayed": False}:
+            raise ValueError("integration cutoff fixture failed")
+        try:
+            core.dispatch_one(path, current, fail)
+        except OSError:
+            pass
+        else:
+            raise ValueError("integration retry fixture did not fail")
+        before = core.inspect(path, current)
+        if before["waiting"] != 1 or before["ready"] != 2:
+            raise ValueError("integration retry state failed")
+        saved = archive.export_snapshot(path, root / "archives")
+        bundle = root / "archives" / saved["archive"]
+        if not archive.verify_archive(bundle, rehearse=True)["restore_rehearsed"]:
+            raise ValueError("integration archive verification failed")
+        restored = root / "restored.sqlite3"
+        # Rehearse using the same exact SQLite backup copy into a disposable ledger.
+        with closing(archive.open_readonly(bundle / "ledger.sqlite3")) as db:
+            archive.copy_db(db, restored, time.monotonic() + archive.MAX_SECONDS)
+        if not sources.admit_page(restored, page, current)["replayed"]:
+            raise ValueError("integration restored cursor replay failed")
+        sent = []
+        result = core.dispatch_burst(restored, sent.append, lambda: current, lambda: 0)
+        if result != {"accepted": 2, "stop": "waiting"}:
+            raise ValueError("integration ready drain failed")
+        result = core.dispatch_burst(restored, sent.append, lambda: current + 60, lambda: 0)
+        if result != {"accepted": 1, "stop": "empty"} or len(sent) != 3:
+            raise ValueError("integration retry drain failed")
+        if not sources.admit_page(restored, page, current + 60)["replayed"]:
+            raise ValueError("integration terminal replay failed")
+        titles = {item["title"].split(" · ")[-1] for item in sent}
+        if titles != {"Operation accepted", "Operation failed", "Completion held"}:
+            raise ValueError("integration rendered outcome mismatch")
+        if core.inspect(restored)["accepted"] != 3 or core.inspect(path, current) != before:
+            raise ValueError("integration original ledger or acceptance mismatch")
+    print("PASS isolated source cutoff, retry, archive/restore, replay and provider-neutral drain; no production delivery")
+
+
 def readiness_self_test():
     """Synthetic head, shadow prefix, freshness and loaded settings only."""
     stamp = "2026-12-26T00:00:00Z"
@@ -1286,6 +1352,12 @@ if __name__ == "__main__":
             print(json.dumps(checkpoint_terminal_journal(
                 SHADOW, sys.argv[1] == "journal-shadow-init", query_terminal_journal
             ), indent=2))
+        elif sys.argv[1:] == ["journal-cutover-review"]:
+            require_state_mount()
+            previous = read_shadow_checkpoint(SHADOW)
+            print(json.dumps(asyncio.run(query_terminal_journal(previous, cutover=True)), indent=2))
+        elif sys.argv[1:] == ["integration-self-test"]:
+            integration_self_test()
         elif sys.argv[1:] == ["journal-self-test"]:
             journal_audit.self_test()
         elif sys.argv[1:] == ["journal-audit"]:
@@ -1382,6 +1454,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "journal-cutover-review", "integration-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

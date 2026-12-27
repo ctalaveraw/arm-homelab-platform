@@ -33,6 +33,8 @@ ORIGINS = ("native", "historical", "synthetic")
 OUTCOMES = ("accepted", "held", "failed", "uncertain")
 CHECK_FIELDS = ("verification", "credential_cleanup", "scratch_cleanup")
 CHECKS = ("pass", "fail", "unknown", "not_applicable")
+NATIVE_REPORT_CLASSES = ("accepted_checks_reported_clear", "accepted_checks_unresolved",
+                         "held", "failed", "uncertain")
 
 
 class AuditHold(ValueError):
@@ -127,6 +129,7 @@ class JournalAudit:
         self.origins = Counter()
         self.outcomes = Counter()
         self.unknown = Counter()
+        self.native_classes = Counter()
         self.fingerprint = hashlib.sha256(b"quietmesh.notification.journal-audit.v1\0")
         self.age = 0
 
@@ -193,10 +196,42 @@ class JournalAudit:
             self.outcomes[row["outcome"]] += 1
             for key in CHECK_FIELDS:
                 self.unknown[key] += row[key] == "unknown"
+            if row["origin"] == "native":
+                classification = row["outcome"]
+                if classification == "accepted":
+                    classification = ("accepted_checks_reported_clear"
+                                      if all(row[k] in ("pass", "not_applicable") for k in CHECK_FIELDS)
+                                      else "accepted_checks_unresolved")
+                self.native_classes[classification] += 1
         self.pages += 1
         self.after = end
         self.age = max(self.age, page["age_seconds"])
         self.complete = end == page["total"]
+
+    def cutover_review(self, current):
+        """Evidence for a future owner-reviewed cutoff, never a source activation."""
+        report = self.report()
+        require(self.previous is not None and self.prefix_verified)
+        require(type(current) in (int, float) and math.isfinite(current))
+        publication_age = current - utc(report["published_at"]).timestamp()
+        require(publication_age >= -5)
+        total = report["rows_audited"]
+        return {
+            **report,
+            "review_state": "hold_producer_contract",
+            "reviewed_at": dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat(),
+            "publication_age_seconds": max(0, round(publication_age)),
+            "native_report_classes": {k: self.native_classes[k] for k in NATIVE_REPORT_CLASSES},
+            "historical_rows": self.origins["historical"],
+            "synthetic_rows": self.origins["synthetic"],
+            "candidate_initial_cursor": total,
+            "candidate_prefix_sha256": report["projection_sha256"],
+            "rows_before_candidate_cursor": total,
+            "cutoff_selected": False,
+            "activation_authorized": False,
+            "producer_contract_eligible": False,
+            "remaining_snapshot_row_slots": MAX_ROWS - total,
+        }
 
     def report(self):
         require(self.complete and self.anchor is not None)
@@ -278,12 +313,12 @@ def head_health(value, current, max_age=300):
     return result
 
 
-async def audit_pages(fetch, previous=None):
+async def audit_pages(fetch, previous=None, review_clock=None):
     """Fetch only successive fixed-size pages; abort on first inconsistent page."""
     audit = JournalAudit(previous)
     while not audit.complete:
         audit.accept(await fetch(audit.after))
-    return audit.report()
+    return audit.report() if review_clock is None else audit.cutover_review(review_clock())
 
 
 def self_test():

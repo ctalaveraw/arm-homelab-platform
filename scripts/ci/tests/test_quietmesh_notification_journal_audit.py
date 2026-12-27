@@ -162,6 +162,52 @@ class JournalAuditTests(unittest.TestCase):
         self.assertEqual(calls, [0, 10])
 
 
+class CutoverReviewTests(unittest.TestCase):
+    def test_full_review_classifies_without_activating(self):
+        initial = audit.JournalAudit()
+        initial.accept(page(0))
+        baseline = audit.checkpoint_from_report(initial.report())
+        rows = [row(i) for i in range(1, 8)]
+        rows[0].update(outcome="accepted", verification="pass", scratch_cleanup="not_applicable")
+        rows[1].update(outcome="accepted", scratch_cleanup="fail")
+        rows[2].update(outcome="failed")
+        rows[3].update(outcome="held")
+        rows[5] = row(6, "historical")
+        rows[6] = row(7, "synthetic")
+        state = audit.JournalAudit(baseline)
+        state.accept(dict(page(7), rows=rows, published_at="2026-12-26T00:01:00Z"))
+        result = state.cutover_review(NOW)
+        self.assertEqual(result["native_report_classes"], {
+            "accepted_checks_reported_clear": 1, "accepted_checks_unresolved": 1,
+            "failed": 1, "held": 1, "uncertain": 1})
+        self.assertEqual(result["candidate_initial_cursor"], 7)
+        self.assertEqual(result["candidate_prefix_sha256"], result["projection_sha256"])
+        self.assertEqual(result["historical_rows"], 1)
+        self.assertEqual(result["synthetic_rows"], 1)
+        self.assertFalse(result["activation_authorized"])
+        self.assertFalse(result["cutoff_selected"])
+        self.assertFalse(result["delivery_eligible"])
+        self.assertNotIn("fixture-1", str(result))
+
+    def test_requires_full_prefix_and_nonfuture_publication(self):
+        state = audit.JournalAudit()
+        state.accept(page(0))
+        with self.assertRaises(audit.AuditHold):
+            state.cutover_review(NOW)
+        baseline = audit.checkpoint_from_report(state.report())
+        state = audit.JournalAudit(baseline)
+        state.accept(dict(page(11), published_at="2026-12-26T00:01:00Z"))
+        with self.assertRaises(audit.AuditHold):
+            state.cutover_review(NOW)
+        state.accept(dict(page(11, 10), published_at="2026-12-26T00:01:00Z"))
+        with self.assertRaises(audit.AuditHold):
+            state.cutover_review(audit.utc(STAMP).timestamp())
+        self.assertEqual(state.cutover_review(NOW)["candidate_initial_cursor"], 11)
+
+    def test_isolated_integration_rehearsal(self):
+        notify.integration_self_test()
+
+
 class JournalReadinessTests(unittest.TestCase):
     def test_head_projection_prefix_and_partial(self):
         prior = audit.JournalAudit()

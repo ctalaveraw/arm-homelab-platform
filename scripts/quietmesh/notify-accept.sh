@@ -3,8 +3,8 @@
 set -euo pipefail
 
 mode=${1:---read-only}
-if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health && "$mode" != --test-provider && "$mode" != --test-wave && "$mode" != --test-lifecycle && "$mode" != --test-readiness && "$mode" != --test-archive ) ]]; then
-    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health|--test-provider|--test-wave|--test-lifecycle|--test-readiness|--test-archive]" >&2
+if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health && "$mode" != --test-provider && "$mode" != --test-wave && "$mode" != --test-lifecycle && "$mode" != --test-readiness && "$mode" != --test-archive && "$mode" != --test-integration && "$mode" != --review-cutover ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health|--test-provider|--test-wave|--test-lifecycle|--test-readiness|--test-archive|--test-integration|--review-cutover]" >&2
     exit 2
 fi
 expected=home-phy-srv-deb-gitops-controller-01
@@ -52,6 +52,8 @@ echo "=== Notification state before test (loaded sender policy) ==="
 notify diagnose-deployed
 if [[ "$mode" == --test-source ]]; then
     notify source-self-test
+elif [[ "$mode" == --test-integration ]]; then
+    notify integration-self-test
 elif [[ "$mode" == --test-archive ]]; then
     notify archive-self-test
 elif [[ "$mode" == --test-readiness ]]; then
@@ -70,17 +72,20 @@ elif [[ "$mode" == --test-journal ]]; then
     notify journal-self-test
 elif [[ "$mode" == --test-shadow ]]; then
     notify journal-shadow-self-test
-elif [[ "$mode" == --audit-journal || "$mode" == --init-shadow || "$mode" == --check-shadow ]]; then
+elif [[ "$mode" == --audit-journal || "$mode" == --init-shadow || "$mode" == --check-shadow || "$mode" == --review-cutover ]]; then
     notify_root=/srv/storage/state/services/quietmesh-notify
     if ! run_as_sampler /usr/bin/test -x "$notify_root" || ! run_as_sampler /usr/bin/test -x "$notify_root/feed"; then
         echo "HOLD: sampler service identity cannot traverse notification state" >&2
         exit 1
     fi
-    if [[ "$mode" != --audit-journal ]] && ! run_as_sampler /usr/bin/test -w "$notify_root/feed"; then
+    if [[ "$mode" != --audit-journal && "$mode" != --review-cutover ]] && ! run_as_sampler /usr/bin/test -w "$notify_root/feed"; then
         echo "HOLD: sampler service identity cannot write shadow checkpoint directory" >&2
         exit 1
     fi
     echo "PASS sampler service identity state access"
+    if [[ "$mode" == --review-cutover ]]; then
+        notify integration-self-test
+    fi
     run_as_sampler /usr/local/libexec/quietmesh-notify-sample "$mode"
 fi
 if [[ "$mode" == --test-delivery || "$mode" == --test-receipt ]]; then
@@ -110,6 +115,8 @@ for unit in quietmesh-notify-sample.service quietmesh-notify-send.service; do
 done
 if [[ "$mode" == --test-source ]]; then
     echo "PASS controller inspection and isolated source cursor test; no delivery attempted."
+elif [[ "$mode" == --test-integration || "$mode" == --review-cutover ]]; then
+    echo "PASS controller inspection and isolated integration rehearsal; no production activation or delivery attempted."
 elif [[ "$mode" == --test-archive ]]; then
     echo "PASS controller inspection and isolated archive restore rehearsal; no delivery attempted."
 elif [[ "$mode" == --test-readiness ]]; then
