@@ -37,6 +37,7 @@ STATE = BASE / "sender/state.json"
 EVENTS = BASE / "sender/events-v2.sqlite3"
 ARCHIVES = BASE / "sender/archives"
 PROGRESS_STATE = BASE / "sender/progress-v1.sqlite3"
+PROGRESS_ARCHIVES = BASE / "sender/progress-archives"
 PHASES = (
     "census_required", "historical_byte_match", "archive_qualification_required",
     "capture_admission_required", "admission_observed_recheck_required",
@@ -1374,7 +1375,23 @@ def progress_state_self_test():
         if progress_state.inspect(path)["pending_scopes"] != 0:
             raise ValueError("progress pending cleanup fixture failed")
 
-    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing and retry; no delivery attempted")
+        phase = dict(second, phase="verify", operation_id="copy-two")
+        progress_state.queue(path, phase, current + 61)
+        retirement = {**{field: phase[field] for field in progress.IDENTITY},
+                      "sequence": phase["sequence"], "observation_sha256": progress_state.observation_digest(phase),
+                      "receipt_id": "fixture-retired-phase", "occurred_at": phase["emitted_at"]}
+        if not progress_state.retire_scope(path, retirement, current + 61):
+            raise ValueError("progress retirement fixture failed")
+        if progress_state.queue(path, phase, current + 61)["state"] != "phase_retired":
+            raise ValueError("progress retirement replay fixture failed")
+        root = Path(directory) / "progress-archives"
+        saved = archive.export_progress(path, root)
+        restored = archive.verify_progress(root / saved["archive"], rehearse=True)
+        if (saved["counts"]["retirements"] != 1 or saved["counts"]["fences"] != 1
+                or not restored["restore_rehearsed"] or restored["production_restore"]):
+            raise ValueError("progress archive fixture failed")
+
+    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing, retry, retirement and archive restore; no delivery attempted")
 
 
 def readiness_self_test():
@@ -1450,6 +1467,20 @@ if __name__ == "__main__":
                 raise ValueError("invalid archive name")
             archive.private_path(ARCHIVES, directory=True)
             print(json.dumps(archive.verify_archive(ARCHIVES / name, rehearse=True), indent=2))
+        elif sys.argv[1:] == ["progress-archive-export"]:
+            require_state_mount()
+            os.umask(0o077)
+            progress_state.private_file(PROGRESS_STATE)
+            with sender_lock(STATE):
+                print(json.dumps(archive.export_progress(PROGRESS_STATE, PROGRESS_ARCHIVES), indent=2))
+        elif len(sys.argv) == 3 and sys.argv[1] == "progress-archive-verify":
+            require_state_mount()
+            os.umask(0o077)
+            name = sys.argv[2]
+            if not re.fullmatch(r"progress-[a-z0-9_]{8}", name):
+                raise ValueError("invalid progress archive name")
+            archive.private_path(PROGRESS_ARCHIVES, directory=True)
+            print(json.dumps(archive.verify_progress(PROGRESS_ARCHIVES / name, rehearse=True), indent=2))
         elif sys.argv[1:] == ["readiness-self-test"]:
             readiness_self_test()
         elif sys.argv[1:] == ["lifecycle-self-test"]:
@@ -1502,7 +1533,8 @@ if __name__ == "__main__":
             report = diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone, JOURNAL_HEAD)
             print(json.dumps({**report, "settings_source": "loaded_systemd_execstart",
                               "profile": profile, "archive_inventory": archive.inspect(ARCHIVES),
-                              "progress_state_inventory": progress_state.inspect(PROGRESS_STATE)}, indent=2))
+                              "progress_state_inventory": progress_state.inspect(PROGRESS_STATE),
+                              "progress_archive_inventory": archive.inspect(PROGRESS_ARCHIVES, "progress")}, indent=2))
         elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
             minutes = int(sys.argv[3]) if len(sys.argv) >= 4 else cadence.DEFAULT_MINUTES
@@ -1528,6 +1560,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

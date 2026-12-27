@@ -4,6 +4,7 @@ Only an authenticated future adapter may call these primitives. An acceptance
 call is the caller's assertion of provider acceptance, not device receipt.
 There is no credential, scheduler, infrastructure or transport dependency.
 """
+import hashlib
 import json
 import math
 import os
@@ -16,12 +17,13 @@ import notification_core as core
 import notification_policy as policy
 import notification_progress as progress
 
-VERSION = 2
+VERSION = 3
 MAX_ATTEMPTS = 4
 CLAIM_SECONDS = 30
 ELIGIBLE = ("routine_eligible", "milestone_eligible")
 MAX_SCOPES = 256
 MAX_FENCES = 256
+MAX_RETIREMENTS = 256
 MAX_DB_BYTES = 32 * 1024 * 1024
 ATTEMPT_KEYS = ("source", "operation_id", "correlation_id", "attempt")
 
@@ -47,8 +49,10 @@ def private_file(path):
 
 
 def schema_check(db, version=VERSION):
-    require(version in (1, VERSION) and db.execute("PRAGMA user_version").fetchone()[0] == version)
-    tables = {"scopes", "fences"} | ({"pending"} if version == VERSION else set())
+    require(version in (1, 2, VERSION) and db.execute("PRAGMA user_version").fetchone()[0] == version)
+    tables = {"scopes", "fences"} | ({"pending"} if version >= 2 else set())
+    if version >= 3:
+        tables.add("retirements")
     require({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE sql IS NOT NULL")} == tables)
     require(db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
             <= MAX_DB_BYTES)
@@ -56,17 +60,23 @@ def schema_check(db, version=VERSION):
         "scopes": ("scope", "attempt_key", "latest", "prior", "accepted", "last_accepted_at"),
         "fences": ("attempt_key", "source_receipt", "receipt"),
     }
-    if version == VERSION:
+    if version >= 2:
         columns_by_table["pending"] = ("scope", "observation", "attempts", "next_at", "token", "lease_until")
+    if version >= 3:
+        columns_by_table["retirements"] = ("scope", "source_receipt", "receipt")
     for table, columns in columns_by_table.items():
         info = db.execute(f"PRAGMA table_info({table})").fetchall()
         require(tuple(row[1] for row in info) == columns and tuple(row[5] for row in info)
                 == (1, *([0] * (len(columns) - 1))))
     require(db.execute("SELECT count(*) FROM scopes").fetchone()[0] <= MAX_SCOPES)
     require(db.execute("SELECT count(*) FROM fences").fetchone()[0] <= MAX_FENCES)
-    if version == VERSION:
+    if version >= 2:
         require(db.execute("SELECT count(*) FROM pending").fetchone()[0] <= MAX_SCOPES)
         require(not db.execute("SELECT 1 FROM pending LEFT JOIN scopes USING(scope) WHERE scopes.scope IS NULL").fetchone())
+    if version >= 3:
+        require(db.execute("SELECT count(*) FROM retirements").fetchone()[0] <= MAX_RETIREMENTS)
+        require(not db.execute("SELECT 1 FROM retirements LEFT JOIN scopes USING(scope) "
+                               "WHERE scopes.scope IS NULL").fetchone())
 
 
 def connect(path):
@@ -101,6 +111,12 @@ def connect(path):
                 token TEXT, lease_until REAL
             )""")
             db.execute("PRAGMA user_version=2")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 2:
+            schema_check(db, 2)
+            db.execute("""CREATE TABLE retirements (
+                scope TEXT PRIMARY KEY, source_receipt TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL
+            )""")
+            db.execute("PRAGMA user_version=3")
         schema_check(db)
         limit = MAX_DB_BYTES // db.execute("PRAGMA page_size").fetchone()[0]
         db.execute(f"PRAGMA max_page_count={limit}")
@@ -130,7 +146,7 @@ def row_for(db, scope, attempt):
     for item in (latest, prior, accepted):
         if item is not None:
             require(key(item, progress.IDENTITY) == scope)
-    require(latest is not None)
+    require(latest is not None and key(latest, ATTEMPT_KEYS) == attempt)
     if prior is not None:
         require(progress.compare(prior, latest) == "comparable")
     if accepted is not None:
@@ -143,6 +159,10 @@ def row_for(db, scope, attempt):
 
 def fenced(db, attempt):
     return db.execute("SELECT 1 FROM fences WHERE attempt_key=?", (attempt,)).fetchone() is not None
+
+
+def retired(db, scope):
+    return db.execute("SELECT 1 FROM retirements WHERE scope=?", (scope,)).fetchone() is not None
 
 
 def outcome(state, preview):
@@ -192,6 +212,8 @@ def record_in_transaction(db, observation, scope, attempt, initial, current,
                           delivery_policy, minutes, milestone_percent):
     if fenced(db, attempt):
         return outcome("terminal_fenced", suppressed(initial, "terminal_fenced"))
+    if retired(db, scope):
+        return outcome("phase_retired", suppressed(initial, "phase_retired"))
     active = db.execute("SELECT lease_until FROM pending WHERE scope=? AND token IS NOT NULL",
                         (scope,)).fetchone()
     if active is not None:
@@ -240,7 +262,7 @@ def record_acceptance(path, observation, accepted_at, current):
     scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
     with closing(connect(path)) as db:
         db.execute("BEGIN IMMEDIATE")
-        require(not fenced(db, attempt))
+        require(not fenced(db, attempt) and not retired(db, scope))
         require(not db.execute("SELECT 1 FROM pending WHERE scope=?", (scope,)).fetchone())
         row = row_for(db, scope, attempt)
         require(row is not None and row[0] == observation)
@@ -254,12 +276,7 @@ def record_acceptance(path, observation, accepted_at, current):
         return True
 
 
-def fence_attempt(path, receipt, current):
-    """Retain an explicit terminal receipt identity for one operation attempt.
-
-    This is suppression only, not terminal evidence verification or delivery.
-    A later distinct attempt is not fenced. No progress count creates a fence.
-    """
+def validate_fence(receipt):
     require(isinstance(receipt, dict) and set(receipt) == {*ATTEMPT_KEYS, "receipt_id", "outcome", "occurred_at"})
     core.string(receipt["source"], 128, r"[a-z][a-z0-9_.-]{0,127}")
     for field in ("operation_id", "correlation_id"):
@@ -267,8 +284,14 @@ def fence_attempt(path, receipt, current):
     require(progress.integer(receipt["attempt"], 1))
     core.string(receipt["receipt_id"], 256, r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
     require(receipt["outcome"] in ("completed", "failed"))
-    require(type(current) in (int, float) and math.isfinite(current)
-            and core.event_time(receipt["occurred_at"]) <= current + 5)
+    core.event_time(receipt["occurred_at"])
+    return receipt
+
+
+def fence_attempt(path, receipt, current):
+    """Retain an explicit terminal receipt for an exact attempt; no verification or delivery."""
+    validate_fence(receipt)
+    require(finite(current) and core.event_time(receipt["occurred_at"]) <= current + 5)
     attempt = key(receipt, ATTEMPT_KEYS)
     raw = core.encode(receipt)
     with closing(connect(path)) as db:
@@ -295,8 +318,8 @@ def pending_row(raw):
     require(item is not None and type(attempts) is int and 0 <= attempts <= MAX_ATTEMPTS)
     require(finite(next_at) and (token is None) == (lease_until is None))
     if token is not None:
-        require(isinstance(token, str) and len(token) == 32 and attempts > 0
-                and finite(lease_until) and lease_until <= next_at)
+        core.string(token, 32, r"[0-9a-f]{32}")
+        require(attempts > 0 and finite(lease_until) and lease_until <= next_at)
     return item, attempts, next_at, token, lease_until
 
 
@@ -356,7 +379,7 @@ def claim(path, current, delivery_policy="normal", minutes=policy.DEFAULT_MINUTE
             if attempts >= MAX_ATTEMPTS or current < next_at:
                 continue
             attempt = key(item, ATTEMPT_KEYS)
-            if fenced(db, attempt):
+            if fenced(db, attempt) or retired(db, scope):
                 continue
             row = row_for(db, scope, attempt)
             require(row is not None)
@@ -397,7 +420,7 @@ def settle(path, observation, token, current, provider_accepted):
         require(active is not None and active == token and item == observation
                 and lease_until - CLAIM_SECONDS <= current < lease_until)
         if provider_accepted:
-            require(not fenced(db, attempt))
+            require(not fenced(db, attempt) and not retired(db, scope))
             row = row_for(db, scope, attempt)
             require(row is not None and row[0] == observation)
             require(row[3] is None or current >= row[3])
@@ -410,10 +433,68 @@ def settle(path, observation, token, current, provider_accepted):
         return provider_accepted
 
 
+def observation_digest(item):
+    return hashlib.sha256(core.encode(progress.validate(item)).encode("utf-8")).hexdigest()
+
+
+def validate_retirement(receipt):
+    """Explicit producer assertion about a specific phase/unit, not operation completion."""
+    require(isinstance(receipt, dict) and set(receipt) == {
+        *progress.IDENTITY, "sequence", "observation_sha256", "receipt_id", "occurred_at",
+    })
+    core.string(receipt["source"], 128, r"[a-z][a-z0-9_.-]{0,127}")
+    for field in ("operation_id", "correlation_id"):
+        core.string(receipt[field], 256)
+    core.string(receipt["phase"], 128, r"[a-z][a-z0-9_.-]{0,127}")
+    require(receipt["unit"] in progress.UNITS and progress.integer(receipt["attempt"], 1)
+            and progress.integer(receipt["sequence"], 1))
+    core.string(receipt["observation_sha256"], 64, r"[0-9a-f]{64}")
+    core.string(receipt["receipt_id"], 256, r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
+    core.event_time(receipt["occurred_at"])
+    return receipt
+
+
+def check_retirement(receipt, latest):
+    require(key(receipt, progress.IDENTITY) == key(latest, progress.IDENTITY)
+            and receipt["sequence"] == latest["sequence"]
+            and receipt["observation_sha256"] == observation_digest(latest)
+            and core.event_time(receipt["occurred_at"]) >= core.event_time(latest["emitted_at"]))
+
+
+def retire_scope(path, receipt, current):
+    """Permanently suppress one exact phase/unit of one attempt; retain all evidence.
+
+    Other scopes continue. An authenticated adapter must supply explicit evidence;
+    arrival order or reaching 100% cannot retire a scope. An in-flight external
+    request cannot be retracted. No implicit reopen, prune or provider call.
+    """
+    validate_retirement(receipt)
+    require(finite(current) and core.event_time(receipt["occurred_at"]) <= current + 5 and path.exists())
+    scope, attempt = (key(receipt, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
+    raw = core.encode(receipt)
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute("SELECT receipt FROM retirements WHERE scope=?", (scope,)).fetchone()
+        if existing is not None:
+            require(existing[0] == raw)
+            return False
+        require(not fenced(db, attempt))
+        row = row_for(db, scope, attempt)
+        require(row is not None)
+        check_retirement(receipt, row[0])
+        require(db.execute("SELECT count(*) FROM retirements").fetchone()[0] < MAX_RETIREMENTS)
+        source_receipt = key(receipt, ("source", "receipt_id"))
+        require(not db.execute("SELECT 1 FROM retirements WHERE source_receipt=?", (source_receipt,)).fetchone())
+        db.execute("INSERT INTO retirements VALUES (?,?,?)", (scope, source_receipt, raw))
+        db.commit()
+        return True
+
+
 def inspect(path):
     """Bounded redacted state counts only; never initialize or expose evidence."""
     result = {"state": "not_initialized", "pending_scopes": 0, "exhausted_scopes": 0,
-              "fenced_pending_scopes": 0, "scope_capacity": MAX_SCOPES, "fence_capacity": MAX_FENCES,
+              "fenced_pending_scopes": 0, "retired_scopes": 0, "retired_pending_scopes": 0,
+              "retirement_capacity": MAX_RETIREMENTS, "scope_capacity": MAX_SCOPES, "fence_capacity": MAX_FENCES,
               "scopes": 0, "fenced_scopes": 0, "terminal_fences": 0, "delivery_eligible": False}
     if not path.exists() and not path.is_symlink():
         return result
@@ -428,15 +509,21 @@ def inspect(path):
             blocked = db.execute("SELECT count(*) FROM scopes JOIN fences USING(attempt_key)").fetchone()[0]
             require(0 <= blocked <= scopes <= MAX_SCOPES and 0 <= fences <= MAX_FENCES)
             counts = {}
-            if version == VERSION:
+            if version >= 2:
                 pending = db.execute("SELECT count(*) FROM pending").fetchone()[0]
                 exhausted = db.execute("SELECT count(*) FROM pending WHERE attempts=?", (MAX_ATTEMPTS,)).fetchone()[0]
                 fenced_pending = db.execute("SELECT count(*) FROM pending JOIN scopes USING(scope) "
                                             "JOIN fences USING(attempt_key)").fetchone()[0]
                 counts = {"pending_scopes": pending, "exhausted_scopes": exhausted,
                           "fenced_pending_scopes": fenced_pending}
-            return {**result, **counts, "state": "review" if scopes == MAX_SCOPES or fences == MAX_FENCES else
-                    ("legacy" if version == 1 else "ready"),
+            if version >= 3:
+                counts["retired_scopes"] = db.execute("SELECT count(*) FROM retirements").fetchone()[0]
+                counts["retired_pending_scopes"] = db.execute(
+                    "SELECT count(*) FROM pending JOIN retirements USING(scope)").fetchone()[0]
+            at_capacity = (scopes == MAX_SCOPES or fences == MAX_FENCES
+                           or counts.get("retired_scopes", 0) == MAX_RETIREMENTS)
+            return {**result, **counts, "state": "review" if at_capacity else
+                    ("legacy" if version < VERSION else "ready"),
                     "scopes": scopes, "fenced_scopes": blocked, "terminal_fences": fences}
     except (ValueError, OSError, sqlite3.Error):
         return {**result, "state": "hold"}

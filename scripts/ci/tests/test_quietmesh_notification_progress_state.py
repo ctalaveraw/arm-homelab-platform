@@ -231,6 +231,7 @@ class ProgressStateTests(unittest.TestCase):
         self.baseline()
         state.fence_attempt(self.path, receipt(dict(self.first, operation_id="other")), NOW)
         with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP TABLE retirements")
             db.execute("DROP TABLE pending")
             db.execute("PRAGMA user_version=1")
             db.commit()
@@ -255,6 +256,64 @@ class ProgressStateTests(unittest.TestCase):
         self.assertEqual(state.record(self.path, self.first, NOW)["state"], "replayed")
         self.assertEqual(state.inspect(self.path)["pending_scopes"], 0)
         self.assertEqual(state.queue(self.path, self.second, NOW, milestone_percent=10)["pending"], "queued")
+
+    def retirement(self, item, receipt_id="fixture-retirement", when=NOW):
+        return {**{field: item[field] for field in notify.progress.IDENTITY},
+                "sequence": item["sequence"], "observation_sha256": state.observation_digest(item),
+                "receipt_id": receipt_id, "occurred_at": stamp(when)}
+
+    def test_retire_exact_scope_and_preserve_other_phases(self):
+        state.queue(self.path, self.first, NOW)
+        phase = dict(self.first, phase="verify")
+        state.queue(self.path, phase, NOW)
+        receipt = self.retirement(self.first)
+        self.assertTrue(state.retire_scope(self.path, receipt, NOW))
+        self.assertFalse(state.retire_scope(self.path, receipt, NOW + 1))
+        self.assertEqual(state.queue(self.path, self.second, NOW)["state"], "phase_retired")
+        self.assertEqual(state.claim(self.path, NOW)["observation"], phase)
+        self.assertEqual(state.inspect(self.path)["retired_pending_scopes"], 1)
+        self.assertEqual(state.inspect(self.path)["terminal_fences"], 0)
+        self.assertEqual(state.queue(self.path, dict(self.second, attempt=2), NOW)["state"], "recorded")
+
+    def test_retirement_requires_exact_latest_and_immutable_receipt(self):
+        state.queue(self.path, self.first, NOW)
+        state.queue(self.path, self.second, NOW)
+        for receipt in (self.retirement(self.first),
+                        dict(self.retirement(self.second), observation_sha256="0" * 64),
+                        self.retirement(dict(self.second, phase="unknown"))):
+            with self.assertRaises(state.ProgressHold):
+                state.retire_scope(self.path, receipt, NOW)
+        receipt = self.retirement(self.second)
+        self.assertTrue(state.retire_scope(self.path, receipt, NOW))
+        with self.assertRaises(state.ProgressHold):
+            state.retire_scope(self.path, dict(receipt, receipt_id="different"), NOW)
+        other = dict(self.second, phase="verify")
+        state.queue(self.path, other, NOW)
+        with self.assertRaises(state.ProgressHold):
+            state.retire_scope(self.path, self.retirement(other), NOW)
+        self.assertEqual(state.inspect(self.path)["retired_scopes"], 1)
+
+    def test_retirement_blocks_claim_settlement_without_resetting_budget(self):
+        state.queue(self.path, self.first, NOW)
+        claim = state.claim(self.path, NOW)
+        state.retire_scope(self.path, self.retirement(self.first), NOW + 1)
+        with self.assertRaises(state.ProgressHold):
+            state.settle(self.path, self.first, claim["token"], NOW + 1, True)
+        self.assertIsNone(state.claim(self.path, NOW + 60))
+        self.assertEqual(state.inspect(self.path)["retired_pending_scopes"], 1)
+
+    def test_v2_migration_preserves_pending_claim(self):
+        state.queue(self.path, self.first, NOW)
+        claim = state.claim(self.path, NOW)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP TABLE retirements")
+            db.execute("PRAGMA user_version=2")
+            db.commit()
+        before = self.path.read_bytes()
+        self.assertEqual(state.inspect(self.path)["state"], "legacy")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertTrue(state.settle(self.path, self.first, claim["token"], NOW + 1, True))
+        self.assertEqual(state.inspect(self.path)["state"], "ready")
 
     def test_self_test(self):
         notify.progress_state_self_test()
