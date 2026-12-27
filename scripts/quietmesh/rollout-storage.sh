@@ -15,6 +15,8 @@ if [[ $gateway_only == no ]]; then
 fi
 cd /srv/platform
 [[ -z $(git status --porcelain) ]] || die "Platform checkout modified"
+# Explicit privilege validation is intentionally separate from SSH login.
+echo "=== PRIVILEGE PREFLIGHT (sudo) ==="
 sudo -v
 # Do not replace the producer or staged native adapters during an active capture.
 state=/home/runner/.local/state/quietmesh-recovery
@@ -27,7 +29,15 @@ if [[ -d "$state" && ! -L "$state" ]]; then
     fi
 fi
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+ssh_options=()
+ssh_target=
+cleanup() {
+    if [[ -n $ssh_target ]]; then
+        ssh "${ssh_options[@]}" -O exit "$ssh_target" >/dev/null 2>&1 || true
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
 python3 - "$revision" "$archive" "$digest" "$uv" "$evidence" >"$work/deploy.json" <<'PY'
 import json,sys
 sha,archive,digest,uv,evidence=sys.argv[1:]
@@ -37,6 +47,7 @@ print(json.dumps(dict(quietmesh_release_sha=sha,quietmesh_archive=archive,
     quietmesh_unified=True,quietmesh_extended_pve=True,quietmesh_enable=True,
     quietmesh_observation_targets=["pve","pbs"])))
 PY
+echo "=== 1/4 BUILD SEALED RELEASE (Ansible become prompt) ==="
 ansible-playbook -K ansible/playbooks/quietmesh-build.yml -e "@$work/deploy.json"
 release=/srv/apps/quietmesh-mcp/releases/$revision
 if [[ $gateway_only == yes ]]; then
@@ -83,6 +94,7 @@ rollback=$(sudo mktemp -d /root/quietmesh-rollout.XXXXXXXX)
 sudo cp -p /etc/systemd/system/quietmesh-mcp.service "$rollback/unit"
 sudo cp -p /usr/local/sbin/quietmesh-runtime "$rollback/runtime"
 echo "Controller rollback: $rollback"
+echo "=== 2/4 ACTIVATE CONTROLLER (Ansible become prompt) ==="
 if ! ansible-playbook -K ansible/playbooks/quietmesh-deploy.yml -e "@$work/deploy.json"; then
     sudo install -m 0644 "$rollback/unit" /etc/systemd/system/quietmesh-mcp.service
     sudo install -m 0755 "$rollback/runtime" /usr/local/sbin/quietmesh-runtime
@@ -91,6 +103,7 @@ if ! ansible-playbook -K ansible/playbooks/quietmesh-deploy.yml -e "@$work/deplo
     die "Activation failed; previous controller service restored"
 fi
 sudo systemctl is-active --quiet quietmesh-mcp.service || die "Tunnel inactive"
+echo "=== 3/4 NATIVE HOST ROLLOUT ==="
 if [[ $gateway_only == no ]]; then
 # Root SSH is the operator's existing access, not the MCP observation key.
 # Use the already-pinned observer public host keys; never use its private key.
@@ -108,7 +121,12 @@ for role in pve pbs; do
     sudo cat "/srv/storage/state/services/quietmesh-mcp/observations/$role.known_hosts" >"$work/$role.known_hosts"
     ssh-keygen -F "$host" -f "$work/$role.known_hosts" >/dev/null || die "Missing pinned host key for $role"
     ssh_options=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$work/$role.known_hosts"
-        -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519)
+        -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519
+        -o ForwardAgent=no -o ForwardX11=no
+        -o ControlMaster=auto -o ControlPersist=300
+        -o "ControlPath=$work/$role.sock")
+    ssh_target="root@$host"
+    echo "=== $role: authenticate once (controller SSH identity or password) ==="
     # Fixed, validated revision expands locally into the remote path.
     # shellcheck disable=SC2029
     ssh "${ssh_options[@]}" "root@$host" "umask 077; mkdir -p '$remote'; test ! -L '$remote'"
@@ -132,10 +150,14 @@ for role in pve pbs; do
     if [[ $role == pbs ]]; then
         ssh -t "${ssh_options[@]}" "root@$host" "cd '$remote' && bash enable-host-observer-lvm '$expected' pbs"
     fi
+    # Close the temporary per-host connection even on successful rollout.
+    ssh "${ssh_options[@]}" -O exit "$ssh_target" >/dev/null 2>&1 || true
+    ssh_target=
 done
 else
     echo "PASS native rollout skipped; no root SSH or PBS authorization changes"
 fi
+echo "=== 4/4 LOCAL LIVE MCP ACCEPTANCE ==="
 echo "=== LOCAL LIVE MCP ACCEPTANCE ==="
 sudo -u quietmesh-mcp -- /bin/bash -c 'cd "$1" && exec .venv/bin/python -B -m ops.observer_probe --extended /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations' _ "$release"
 sudo systemctl show quietmesh-mcp.service -p MainPID -p NRestarts -p ActiveState -p UnitFileState

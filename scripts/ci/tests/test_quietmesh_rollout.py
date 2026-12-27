@@ -156,3 +156,28 @@ exit "${FAIL_SSH:-0}"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not resolve to GitHub", result.stdout)
         self.assertFalse((self.root / "trace").exists())
+
+
+class NativeRolloutContractTests(unittest.TestCase):
+    def test_private_per_role_control_socket_and_cleanup(self):
+        script = (SCRIPT.parent / "rollout-storage.sh").read_text()
+        self.assertIn('work=$(mktemp -d)', script)
+        self.assertIn('trap cleanup EXIT', script)
+        self.assertIn('-o ForwardAgent=no -o ForwardX11=no', script)
+        self.assertIn('-o ControlMaster=auto -o ControlPersist=300', script)
+        self.assertIn('-o "ControlPath=$work/$role.sock"', script)
+        self.assertIn('ssh "${ssh_options[@]}" -O exit "$ssh_target"', script)
+        self.assertIn('UserKnownHostsFile=$work/$role.known_hosts', script)
+        self.assertIn('HostKeyAlgorithms=ssh-ed25519', script)
+
+    def test_four_operator_phases(self):
+        script = (SCRIPT.parent / "rollout-storage.sh").read_text()
+        stages = [
+            "1/4 BUILD SEALED RELEASE",
+            "2/4 ACTIVATE CONTROLLER",
+            "3/4 NATIVE HOST ROLLOUT",
+            "4/4 LOCAL LIVE MCP ACCEPTANCE",
+        ]
+        self.assertEqual(sorted(script.index(stage) for stage in stages),
+                         [script.index(stage) for stage in stages])
+        self.assertEqual(script.count("ansible-playbook -K"), 2)
