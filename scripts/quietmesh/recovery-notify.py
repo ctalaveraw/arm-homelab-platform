@@ -329,7 +329,7 @@ def safe_failure(exc):
         return "explicit event ID conflicts with recorded content"
     if isinstance(exc, core.LedgerFull):
         return "explicit event ledger full; operator maintenance required"
-    if isinstance(exc, ValueError):
+    if isinstance(exc, (ValueError, TypeError)):
         return "input or status validation failed"
     return "unexpected operation failure"
 
@@ -599,7 +599,7 @@ def pending_format(pending):
             raise ValueError("invalid legacy status payload")
         return "legacy_payload"
     if not isinstance(pending.get("message"), str):
-        raise ValueError("missing pending status presentation")
+        raise TypeError("missing or invalid pending status presentation")
     return "legacy_message"
 
 
