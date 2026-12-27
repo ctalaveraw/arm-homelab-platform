@@ -1412,3 +1412,47 @@ explicit owner gate to the terminal authorization, catch up the terminal
 cursor first, and dispatch only fresh scopes actually present in the current
 authenticated snapshot. No stale pending progress should be sent while the
 producer is absent, held or no longer advertises that scope.
+
+### Owner-gated authenticated operation progress
+
+The terminal source and sampled status retain their existing authority and
+priority. Operation progress uses the separate authenticated `progress.json`
+snapshot from the same fixed producer root. A matching terminal journal head,
+fresh observation, exact durable terminal cursor/prefix, and an intact paired
+ledger are required. Publication alone does not authorize progress delivery.
+
+Deploy with the existing notification playbook, preserving the selected
+milestone configuration. Run `sudo bash scripts/quietmesh/notify-accept.sh --test-live-progress`
+for a temporary, mock-provider end-to-end rehearsal. No production state or
+phone delivery is attempted by this test.
+
+Once the parent producer is installed and its coherent publication verified:
+
+1. `sudo bash scripts/quietmesh/notify-accept.sh --review-trusted-progress`
+2. `sudo bash scripts/quietmesh/notify-accept.sh --prepare-progress-activation`
+3. Review the prospective cutoff, stream and terminal prefix. Within 15 minutes,
+   run `sudo bash scripts/quietmesh/notify-accept.sh --activate-progress SHA256`
+   with the displayed candidate digest. This writes a separate owner approval,
+   only after the sender identity verifies the exact paired ledger and source.
+4. Check `--read-only` and the next genuine phone receipt. An empty but valid
+   snapshot is permitted; it cannot cause a notification.
+
+The existing sender serializes terminal admission and delivery before sampled
+status, then at most one bounded operation progress attempt per tick. It
+rechecks the source, current exact observation, terminal cursor and owner gate
+immediately before delivery. A terminal backlog, unavailable, inconsistent or
+stale source, missing state, omitted scope, pre-cutoff observation, or exhausted
+time budget cannot authorize progress. Omission does not retire a scope or
+erase its retry history. A transport already in flight may complete if the
+source or owner gate changes; an ambiguous provider result is not acceptance.
+The observer's existing 15-minute cadence and configured milestone policy
+apply; normal delivery does not require an LLM.
+
+Use `--pause-progress-activation` to pause only this route and
+`--resume-progress-activation` to revalidate and resume without moving the
+cutoff or clearing state. Pausing the terminal source also prevents progress
+dispatch; it does not reset the independent progress approval. Never fabricate
+an approval, initialize a missing ledger, or restore one half independently.
+Rollback to the preceding release stops live progress routing while keeping
+the durable ledger and owner marker; pause explicitly before rollback so a
+subsequent upgrade cannot silently resume progress.

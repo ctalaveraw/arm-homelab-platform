@@ -210,13 +210,8 @@ def page_slice(value, after, end, cutoff, current):
     return page, fences, binding, sources.fenced_digest(digest, fences, **binding)
 
 
-def admit_verified_snapshot(events, progress_path, value, approval, current, profile="concise"):
-    """Trusted caller with shared sender lock only; no CLI or live activation.
-
-    The reviewed approval must be locally authenticated outside this primitive.
-    Reconstruct the last committed page digest using the entire upstream
-    prefix. Any earlier row drift, reset, shrink or wrong cutoff holds.
-    """
+def verified_position(events, value, approval, current):
+    """Read-only exact durable prefix proof, including the last committed page."""
     validate_candidate(value, approval, current)
     if not events.exists():
         raise TrustHold("source not activated")
@@ -230,6 +225,12 @@ def admit_verified_snapshot(events, progress_path, value, approval, current, pro
         require(initial <= last_after < position)
         _, _, _, expected = page_slice(value, last_after, position, cutoff, current)
         require(expected == last_digest)
+    return position, last_digest, cutoff
+
+
+def admit_verified_snapshot(events, progress_path, value, approval, current, profile="concise"):
+    """Admit one exact page only under the trusted caller's shared sender lock."""
+    position, last_digest, cutoff = verified_position(events, value, approval, current)
     end = min(position + core.MAX_BATCH_EVENTS, len(value["rows"]))
     while end > position:
         proposed = {"schema": sources.SCHEMA, "source": value["source"], "stream": value["stream"],
