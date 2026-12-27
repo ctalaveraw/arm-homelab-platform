@@ -29,6 +29,7 @@ from notification_provider import DeliveryProvider, Presentation, validate_prese
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
 SHADOW = BASE / "feed/terminal-journal-shadow.json"
+JOURNAL_HEAD = BASE / "feed/terminal-journal-head.json"
 STATE = BASE / "sender/state.json"
 EVENTS = BASE / "sender/events-v2.sqlite3"
 PHASES = (
@@ -148,7 +149,46 @@ def read_json(path):
     return json.loads(data)
 
 
-async def query():
+def unavailable_sample(current):
+    return {"schema": 1, "state": "unavailable", "sampled_at": current,
+            "release_authorized": False}
+
+
+async def observe_session(session, publish_status, publish_head, read_baseline, clock):
+    """Publish status before a separate bounded, read-only journal-head attempt."""
+    try:
+        result = await session.call_tool("recovery_workplan", {"view": "status"})
+        if result.isError:
+            raise ValueError("status tool error")
+        data = projection(result.structuredContent, clock())
+    except Exception as exc:  # noqa: BLE001 - independently contain SDK errors.
+        print("Recovery observer unavailable:", safe_failure(exc), file=sys.stderr)
+        data = unavailable_sample(clock())
+    publish_status(data)
+    try:
+        async with asyncio.timeout(5):
+            result = await session.call_tool("recovery_workplan", {"view": "terminal_journal", "offset": 0})
+    except Exception as exc:  # noqa: BLE001 - transport failure is not an empty journal.
+        print("Terminal head unavailable:", safe_failure(exc), file=sys.stderr)
+        head = journal_audit.head_marker("unavailable", clock())
+    else:
+        page = result.structuredContent
+        if result.isError or (isinstance(page, dict) and page.get("ok") is False):
+            head = journal_audit.head_marker("unavailable", clock())
+        else:
+            try:
+                try:
+                    previous = read_baseline()
+                except FileNotFoundError:
+                    previous = None
+                head = journal_audit.head_projection(page, clock(), previous)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                print("Terminal head hold:", safe_failure(exc), file=sys.stderr)
+                head = journal_audit.head_marker("hold", clock())
+    publish_head(head)
+
+
+async def query(publish_status, publish_head):
     # Imported only by the producer, using the pinned MCP release interpreter.
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -162,10 +202,8 @@ async def query():
         ClientSession(*streams) as session,
     ):
         await session.initialize()
-        result = await session.call_tool("recovery_workplan", {"view": "status"})
-        if result.isError:
-            raise ValueError("status tool error")
-        return result.structuredContent
+        await observe_session(session, publish_status, publish_head,
+                              lambda: read_shadow_checkpoint(SHADOW), now)
 
 
 async def query_terminal_journal(previous=None):
@@ -337,15 +375,26 @@ def safe_failure(exc):
 
 
 def sample():
+    published = {"status": False, "head": False}
+
+    def publish_status(data):
+        write_json(SAMPLE, data, 0o640)
+        published["status"] = True
+        print("Recovery notification sample:", data["state"])
+
+    def publish_head(data):
+        write_json(JOURNAL_HEAD, data, 0o640)
+        published["head"] = True
+        print("Terminal journal head:", data["state"])
+
     try:
-        data = projection(asyncio.run(query()), now())
-    except Exception as exc:  # noqa: BLE001 - SDK failures must publish only an unavailable marker.
-        # No raw exception, host payload, credential, or path goes to the feed.
-        print("Recovery observer unavailable:", safe_failure(exc), file=sys.stderr)
-        data = {"schema": 1, "state": "unavailable", "sampled_at": now(),
-                "release_authorized": False}
-    write_json(SAMPLE, data, 0o640)
-    print("Recovery notification sample:", data["state"])
+        asyncio.run(query(publish_status, publish_head))
+    except Exception as exc:  # noqa: BLE001 - redact and contain session failures.
+        print("Recovery observer session ended:", safe_failure(exc), file=sys.stderr)
+    if not published["status"]:
+        publish_status(unavailable_sample(now()))
+    if not published["head"]:
+        publish_head(journal_audit.head_marker("unavailable", now()))
 
 
 def effective(data, current):
@@ -837,8 +886,41 @@ def preview(profile):
     print(json.dumps({"event": event, "payload": render_event(event, profile)}, indent=2))
 
 
+def read_journal_health(path, current):
+    """Read only the explicitly redacted group-readable sampler handoff."""
+    try:
+        value = read_json(path)
+        return journal_audit.head_health(value, current, MAX_AGE)
+    except FileNotFoundError:
+        return {"state": "not_observed", "delivery_eligible": False}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"state": "invalid_or_unreadable", "delivery_eligible": False}
+
+
+def parse_sender_settings(raw):
+    """Parse only fixed loaded ExecStart argv; never execute or log raw text."""
+    if not isinstance(raw, str) or len(raw) > 8192 or raw.count("argv[]=") != 1:
+        raise ValueError("sender settings unavailable")
+    match = re.search(
+        r"path=/usr/bin/python3 ; argv\[\]=/usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify\.py "
+        r"send (concise|detailed|verbose|json|debug) (normal|quiet|debug) (1[5-9]|2[0-9]|30)"
+        r"(?: (0|10|25|50))? ;", raw)
+    if match is None:
+        raise ValueError("sender settings unavailable")
+    profile, policy, minutes, milestone = match.groups()
+    return profile, policy, int(minutes), int(milestone or 0)
+
+
+def deployed_settings():
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "quietmesh-notify-send.service", "--property=ExecStart", "--value"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+    return parse_sender_settings(result.stdout)
+
+
 def diagnose(state_path, sample_path, event_path, current, policy="normal", minutes=cadence.DEFAULT_MINUTES,
-             milestone_percent=0):
+             milestone_percent=0, journal_path=None):
     """Redacted diagnostics: bounded exhausted IDs, no credentials or payloads."""
     if policy not in POLICIES:
         raise ValueError("invalid notification policy")
@@ -848,6 +930,8 @@ def diagnose(state_path, sample_path, event_path, current, policy="normal", minu
               "source_cursors": sources.inspect_all(event_path),
               "milestone_percent": cadence.validate_milestone(milestone_percent),
               "progress_interval_seconds": cadence.interval_seconds(minutes)}
+    if journal_path is not None:
+        report["journal_head"] = read_journal_health(journal_path, current)
     sampled = data.get("sampled_at")
     if type(sampled) in (float, int):
         report["sample_age_seconds"] = round(current - sampled)
@@ -1139,6 +1223,34 @@ def lifecycle_self_test():
     print("PASS isolated ledger lifecycle, cursor inventory and milestone policy; no production writes or delivery")
 
 
+def readiness_self_test():
+    """Synthetic head, shadow prefix, freshness and loaded settings only."""
+    stamp = "2026-12-26T00:00:00Z"
+    current = journal_audit.utc(stamp).timestamp() + 10
+    page = {"ok": True, "canonical_ledger": "connected_snapshot", "schema": journal_audit.SCHEMA,
+            "stream": "a" * 32, "published_at": stamp, "age_seconds": 10,
+            "after_cursor": 0, "last_cursor": 0, "total": 0, "truncated": False,
+            "rows": [], "live": False, **dict.fromkeys(journal_audit.FLAGS, False)}
+    audit = journal_audit.JournalAudit()
+    audit.accept(page)
+    baseline = journal_audit.checkpoint_from_report(audit.report())
+    head = journal_audit.head_projection(page, current, baseline)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "head.json"
+        write_json(path, head, 0o640)
+        before = path.read_bytes()
+        report = read_journal_health(path, current)
+        if (report["continuity"] != "prefix_verified" or report["reported_total"] != 0
+                or report["delivery_eligible"] or path.read_bytes() != before
+                or read_journal_health(path, current + 301)["state"] != "stale"):
+            raise ValueError("head readiness fixture failed")
+    raw = ("{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -IB "
+           "/usr/local/libexec/quietmesh-recovery-notify.py send concise normal 15 10 ; ignore_errors=no ; }")
+    if parse_sender_settings(raw) != ("concise", "normal", 15, 10):
+        raise ValueError("loaded sender settings fixture failed")
+    print("PASS isolated journal head readiness and loaded settings; no source activation or delivery")
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
@@ -1154,6 +1266,8 @@ if __name__ == "__main__":
             journal_audit.self_test()
         elif sys.argv[1:] == ["journal-audit"]:
             print(json.dumps(asyncio.run(query_terminal_journal()), indent=2))
+        elif sys.argv[1:] == ["readiness-self-test"]:
+            readiness_self_test()
         elif sys.argv[1:] == ["lifecycle-self-test"]:
             lifecycle_self_test()
         elif sys.argv[1:] == ["wave-self-test"]:
@@ -1199,11 +1313,16 @@ if __name__ == "__main__":
             with sender_lock(STATE):
                 core.retry_exhausted(EVENTS, sys.argv[2], now())
             print("Explicit notification: retry queued")
+        elif sys.argv[1:] == ["diagnose-deployed"]:
+            profile, policy, minutes, milestone = deployed_settings()
+            report = diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone, JOURNAL_HEAD)
+            print(json.dumps({**report, "settings_source": "loaded_systemd_execstart",
+                              "profile": profile}, indent=2))
         elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
             minutes = int(sys.argv[3]) if len(sys.argv) >= 4 else cadence.DEFAULT_MINUTES
             milestone = int(sys.argv[4]) if len(sys.argv) == 5 else 0
-            print(json.dumps(diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone), indent=2))
+            print(json.dumps(diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone, JOURNAL_HEAD), indent=2))
         elif len(sys.argv) in (2, 3) and sys.argv[1] in ("enqueue", "enqueue-test"):
             profile = sys.argv[2] if len(sys.argv) == 3 else "concise"
             event = (test_event(now()) if sys.argv[1] == "enqueue-test"
@@ -1224,6 +1343,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

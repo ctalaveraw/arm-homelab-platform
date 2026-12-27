@@ -3,8 +3,9 @@
 import asyncio
 import copy
 import unittest
+from types import SimpleNamespace
 
-from test_quietmesh_notify import notify
+from test_quietmesh_notify import NOW, notify, raw
 
 audit = notify.journal_audit
 STAMP = "2026-12-26T00:00:00Z"
@@ -159,6 +160,64 @@ class JournalAuditTests(unittest.TestCase):
         with self.assertRaises(audit.AuditHold):
             asyncio.run(audit.audit_pages(fetch))
         self.assertEqual(calls, [0, 10])
+
+
+class JournalReadinessTests(unittest.TestCase):
+    def test_head_projection_prefix_and_partial(self):
+        prior = audit.JournalAudit()
+        prior.accept(page(2))
+        baseline = audit.checkpoint_from_report(prior.report())
+        appended = dict(page(11), published_at="2026-12-26T00:01:00Z")
+        head = audit.head_projection(appended, NOW, baseline)
+        self.assertEqual(head["continuity"], "prefix_verified")
+        self.assertFalse(head["all_rows_in_head"])
+        self.assertEqual(head["head_rows_validated"], 10)
+        self.assertNotIn("fixture-1", str(head))
+        self.assertFalse(head["delivery_eligible"])
+        self.assertEqual(audit.head_health(head, NOW + 301)["state"], "stale")
+        self.assertEqual(audit.head_health(head, NOW)["state"], "connected_read_only")
+        self.assertGreater(audit.head_health(head, NOW)["publication_age_seconds"], 300)
+        changed = copy.deepcopy(appended)
+        changed["rows"][0]["run_id"] = "changed"
+        with self.assertRaises(audit.AuditHold):
+            audit.head_projection(changed, NOW, baseline)
+        prior = audit.JournalAudit()
+        prior.accept(page(11))
+        prior.accept(page(11, 10))
+        larger = audit.checkpoint_from_report(prior.report())
+        self.assertEqual(audit.head_projection(dict(page(12), published_at="2026-12-26T00:01:00Z"), NOW, larger)["continuity"],
+                         "full_audit_required")
+
+    def test_future_and_invalid_handoff_hold(self):
+        with self.assertRaises(audit.AuditHold):
+            audit.head_projection(page(0), audit.utc(STAMP).timestamp() - 10)
+        head = audit.head_projection(page(0), NOW)
+        for changed in (dict(head, delivery_eligible=True), dict(head, private="bad"),
+                        dict(head, head_rows_validated=1)):
+            with self.assertRaises(audit.AuditHold):
+                audit.head_health(changed, NOW)
+
+    def test_independent_status_and_head(self):
+        for fail_status, fail_head in ((False, True), (True, False), (False, False)):
+            with self.subTest(fail_status=fail_status, fail_head=fail_head):
+                log = []
+
+                async def call_tool(name, args, log=log, fail_status=fail_status, fail_head=fail_head):
+                    log.append(args["view"])
+                    if args["view"] == "status":
+                        return SimpleNamespace(isError=fail_status, structuredContent=raw())
+                    self.assertEqual(args, {"view": "terminal_journal", "offset": 0})
+                    if fail_head:
+                        raise TimeoutError
+                    return SimpleNamespace(isError=False, structuredContent=page(0))
+
+                asyncio.run(notify.observe_session(
+                    SimpleNamespace(call_tool=call_tool),
+                    lambda v, log=log: log.append(v["state"]),
+                    lambda v, log=log: log.append(v["state"]),
+                    lambda: None, lambda: NOW))
+                self.assertEqual(log, ["status", "unavailable" if fail_status else "observed",
+                                       "terminal_journal", "unavailable" if fail_head else "connected_read_only"])
 
 
 if __name__ == "__main__":
