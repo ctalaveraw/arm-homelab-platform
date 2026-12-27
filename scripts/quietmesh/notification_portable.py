@@ -135,6 +135,11 @@ def main():
     p.add_argument("--profile", choices=core.PROFILES, default="concise")
     p = sub.add_parser("review-cutover")
     p.add_argument("target", choices=CATALOG)
+    sub.add_parser("route-identity")
+    sub.add_parser("plan-transition")
+    sub.add_parser("verify-transition")
+    sub.add_parser("bundle-manifest")
+    sub.add_parser("verify-bundle")
     args = parser.parse_args()
     try:
         if args.action == "catalog":
@@ -143,12 +148,39 @@ def main():
             result = rehearse()
         elif args.action == "preview":
             result = core.render(core.load_event(sys.stdin.buffer.read(core.MAX_EVENT_BYTES + 1)), args.profile)
-        else:
+        elif args.action == "review-cutover":
             raw = sys.stdin.buffer.read(MAX_STATUS_BYTES + 1)
             require(0 < len(raw) <= MAX_STATUS_BYTES)
             result = cutover_review(json.loads(raw, object_pairs_hook=adapters.unique), args.target)
+        elif args.action in ("bundle-manifest", "verify-bundle"):
+            import notification_bundle as bundle
+
+            root = Path(__file__).resolve().parent
+            if args.action == "bundle-manifest":
+                result = bundle.manifest(root)
+            else:
+                raw = sys.stdin.buffer.read(MAX_STATUS_BYTES + 1)
+                require(0 < len(raw) <= MAX_STATUS_BYTES)
+                result = bundle.verify(root, json.loads(raw, object_pairs_hook=adapters.unique))
+        else:
+            import notification_routing as routing
+
+            raw = sys.stdin.buffer.read(MAX_STATUS_BYTES + 1)
+            require(0 < len(raw) <= MAX_STATUS_BYTES)
+            item = json.loads(raw, object_pairs_hook=adapters.unique)
+            if args.action == "route-identity":
+                result = routing.route_identity(item)
+            else:
+                require(isinstance(item, dict))
+                if args.action == "plan-transition":
+                    require(set(item) == {"current", "target", "status", "captured_at",
+                                          "reviewed_at", "intent", "prior_config"})
+                    result = routing.transition_plan(**item)
+                else:
+                    require(set(item) == {"plan", "current", "target", "status", "now", "prior_config"})
+                    result = routing.verify_transition(**item)
         print(json.dumps(result, sort_keys=True))
-        if args.action == "review-cutover" and result["state"] == "hold":
+        if result.get("state") == "hold":
             return 1
     except Exception:  # noqa: BLE001 - private input and paths must not reach diagnostics.
         parser.exit(1, "HOLD: offline notification input or rehearsal invalid; no network delivery\n")

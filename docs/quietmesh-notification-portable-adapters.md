@@ -108,3 +108,12 @@ later, include the existing notification playbook in the coordinated
 maintenance window, preserve the loaded policy/profile/milestones and
 existing timers, and rerun the isolated notification acceptance checks.
 This document is not maintenance clearance.
+
+## Generation-bound provider review
+
+The later source-only [provider transition contract](quietmesh-notification-provider-transitions.md)
+adds a bounded route factory, redacted configuration identities, expiring
+exact-snapshot switch/rollback plans and deterministic source-bundle
+verification. The original four-file rehearsal remains supported; the
+seven-file manifest includes the additional route and bundle modules.
+No production selector is installed.
