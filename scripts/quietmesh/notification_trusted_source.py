@@ -28,9 +28,35 @@ class TrustHold(ValueError):
     """Untrusted, stale, changed or unapproved eligible snapshot."""
 
 
-def require(condition):
+HOLD_REASONS = {
+    "producer_not_provisioned": "eligible producer not provisioned; deploy producer before preparing activation",
+    "producer_root_metadata": "eligible producer root ownership or permissions invalid",
+    "producer_stream_missing": "eligible producer stream identity missing",
+    "producer_stream_metadata": "eligible producer stream identity invalid",
+    "producer_public_missing": "eligible producer public directory missing",
+    "producer_public_metadata": "eligible producer public directory ownership or permissions invalid",
+    "producer_snapshot_missing": "eligible producer snapshot missing; inspect publisher service",
+    "producer_snapshot_metadata": "eligible producer snapshot ownership, permissions or size invalid",
+    "producer_snapshot_encoding": "eligible producer snapshot encoding or schema invalid",
+    "producer_snapshot_identity": "eligible producer snapshot identity mismatch",
+    "producer_snapshot_stale": "eligible producer snapshot stale or clock inconsistent",
+    "alternate_approval": "alternate source approval exists; reconcile single consumer",
+    "activation_already_bound": "activation already bound or pending; inspect current authorization",
+    "activation_digest_invalid": "activation requires exact 64-character candidate SHA-256",
+    "activation_candidate_missing": "no prepared activation candidate; review producer and prepare first",
+    "activation_digest_mismatch": "activation candidate digest does not match reviewed candidate",
+    "activation_candidate_expired": "activation candidate expired; prepare a fresh candidate",
+}
+
+
+def require(condition, reason=None):
     if not condition:
-        raise TrustHold("eligible source held")
+        raise TrustHold(reason or "eligible source held")
+
+
+def failure_reason(exc):
+    """Allowlisted categories only; never copy arbitrary exception text."""
+    return HOLD_REASONS.get(exc.args[0]) if len(exc.args) == 1 and isinstance(exc.args[0], str) else None
 
 
 def unique(items):
@@ -41,52 +67,80 @@ def unique(items):
     return result
 
 
-def read_file(parent_fd, name, uid, mode, limit, gid=None):
+def read_file(parent_fd, name, uid, mode, limit, gid=None, reason=None):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
     with os.fdopen(fd, "rb") as handle:
         before = os.fstat(handle.fileno())
         require(stat.S_ISREG(before.st_mode) and before.st_uid == uid
                 and (gid is None or before.st_gid == gid) and stat.S_IMODE(before.st_mode) == mode
-                and before.st_nlink == 1 and 0 < before.st_size <= limit)
+                and before.st_nlink == 1 and 0 < before.st_size <= limit, reason)
         raw = handle.read(limit + 1)
         after = os.fstat(handle.fileno())
-        require(len(raw) == before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns)
+        require(len(raw) == before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns, reason)
         return raw
 
 
-def read_snapshot(root, producer_uid, reader_gid, expected_source, current, trusted_uid=0):
+def read_publication(root, producer_uid, reader_gid, name, trusted_uid=0):
     """Fixed root/id/file convention; directory descriptors, no symlink following."""
-    require(root.is_absolute() and root.resolve(strict=True) == root)
+    require(name in ("eligible.json", "progress.json"))
+    try:
+        require(root.is_absolute() and root.resolve(strict=True) == root, "producer_root_metadata")
+    except FileNotFoundError:
+        raise TrustHold("producer_not_provisioned") from None
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root_fd = os.open(root, flags)
     try:
         info = os.fstat(root_fd)
-        require(info.st_uid == trusted_uid and not info.st_mode & 0o022)
-        stream = read_file(root_fd, "stream-id", trusted_uid, 0o444, 33).decode("ascii")
-        require(re.fullmatch(r"[a-f0-9]{32}\n", stream) is not None)
-        public_fd = os.open("public", flags, dir_fd=root_fd)
+        require(info.st_uid == trusted_uid and not info.st_mode & 0o022, "producer_root_metadata")
+        try:
+            stream = read_file(root_fd, "stream-id", trusted_uid, 0o444, 33,
+                               reason="producer_stream_metadata").decode("ascii")
+        except FileNotFoundError:
+            raise TrustHold("producer_stream_missing") from None
+        except UnicodeError:
+            raise TrustHold("producer_stream_metadata") from None
+        require(re.fullmatch(r"[a-f0-9]{32}\n", stream) is not None, "producer_stream_metadata")
+        try:
+            public_fd = os.open("public", flags, dir_fd=root_fd)
+        except FileNotFoundError:
+            raise TrustHold("producer_public_missing") from None
         try:
             info = os.fstat(public_fd)
             require(info.st_uid == producer_uid and info.st_gid == reader_gid
-                    and stat.S_IMODE(info.st_mode) == 0o2750)
-            raw = read_file(public_fd, "eligible.json", producer_uid, 0o640, MAX_BYTES, reader_gid)
+                    and stat.S_IMODE(info.st_mode) == 0o2750, "producer_public_metadata")
+            try:
+                raw = read_file(public_fd, name, producer_uid, 0o640, MAX_BYTES, reader_gid,
+                                "producer_snapshot_metadata")
+            except FileNotFoundError:
+                raise TrustHold("producer_snapshot_missing") from None
         finally:
             os.close(public_fd)
     finally:
         os.close(root_fd)
-    value = json.loads(raw, object_pairs_hook=unique)
-    require(isinstance(value, dict) and raw == core.encode(value).encode("utf-8") + b"\n")
-    require(value.get("source") == expected_source and value.get("stream") == stream.strip())
+    try:
+        value = json.loads(raw, object_pairs_hook=unique)
+        require(isinstance(value, dict) and raw == core.encode(value).encode("utf-8") + b"\n",
+                "producer_snapshot_encoding")
+    except (UnicodeError, json.JSONDecodeError):
+        raise TrustHold("producer_snapshot_encoding") from None
+    require(value.get("stream") == stream.strip(), "producer_snapshot_identity")
+    return value
+
+
+def read_snapshot(root, producer_uid, reader_gid, expected_source, current, trusted_uid=0):
+    value = read_publication(root, producer_uid, reader_gid, "eligible.json", trusted_uid)
+    require(value.get("source") == expected_source, "producer_snapshot_identity")
     return validate_snapshot(value, current)
 
 
 def validate_snapshot(value, current):
     require(isinstance(value, dict) and set(value) == {"schema", "source", "stream", "published_at", "rows"}
-            and value["schema"] == SCHEMA and type(current) in (float, int) and math.isfinite(current))
+            and value["schema"] == SCHEMA and type(current) in (float, int) and math.isfinite(current),
+            "producer_snapshot_encoding")
     sources.identity(value["source"], value["stream"])
     require(re.fullmatch(r"[a-f0-9]{32}", value["stream"]) is not None)
     published = core.event_time(value["published_at"])
-    require(-5 <= current - published <= MAX_AGE)
+    require(-5 <= current - published <= MAX_AGE, "producer_snapshot_stale")
     rows = value["rows"]
     require(isinstance(rows, list) and len(rows) <= MAX_ROWS
             and len(core.encode(value).encode("utf-8")) + 1 <= MAX_BYTES)

@@ -88,11 +88,17 @@ def control(root, action, get_snapshot, current, initialize=None, expected=None,
     import fcntl
 
     trusted.require(os.geteuid() == uid)
+    if action == "activate":
+        trusted.require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected) is not None,
+                        "activation_digest_invalid")
+        if not root.exists() and not root.is_symlink():
+            raise trusted.TrustHold("activation_candidate_missing")
     with directory(root, uid, create=action == "prepare") as fd:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         states = load_states(fd, uid)
         if action == "prepare":
-            trusted.require(all(states[name] is None for name in (PENDING, ACTIVE, PAUSED)))
+            trusted.require(all(states[name] is None for name in (PENDING, ACTIVE, PAUSED)),
+                            "activation_already_bound")
             value = trusted.candidate(get_snapshot(current), current)
             publish(root, fd, DRAFT, value)
             return {"state": "review_required", "candidate": value, "candidate_sha256": digest(value)}
@@ -110,19 +116,22 @@ def control(root, action, get_snapshot, current, initialize=None, expected=None,
             os.fsync(fd)
             return {"state": "active", "cursor_reset": False}
         trusted.require(action == "activate" and isinstance(expected, str)
-                        and re.fullmatch(r"[0-9a-f]{64}", expected) is not None
-                        and states[ACTIVE] is None and states[PAUSED] is None)
+                        and re.fullmatch(r"[0-9a-f]{64}", expected) is not None,
+                        "activation_digest_invalid")
+        trusted.require(states[ACTIVE] is None and states[PAUSED] is None, "activation_already_bound")
         value = states[PENDING]
         if value is None:
             draft = states[DRAFT]
-            trusted.require(draft is not None and draft.get("activation_authorized") is False
-                            and digest(draft) == expected
-                            and 0 <= current - core.event_time(draft["cutoff"]) <= REVIEW_SECONDS)
+            trusted.require(draft is not None and draft.get("activation_authorized") is False,
+                            "activation_candidate_missing")
+            trusted.require(digest(draft) == expected, "activation_digest_mismatch")
+            trusted.require(0 <= current - core.event_time(draft["cutoff"]) <= REVIEW_SECONDS,
+                            "activation_candidate_expired")
             value = {**draft, "activation_authorized": True}
             trusted.validate_candidate(get_snapshot(current), value, current)
             publish(root, fd, PENDING, value)
         else:
-            trusted.require(digest(value) == expected)
+            trusted.require(digest(value) == expected, "activation_digest_mismatch")
             trusted.validate_candidate(get_snapshot(current), value, current)
         initialize("initialize-pending")
         os.rename(PENDING, ACTIVE, src_dir_fd=fd, dst_dir_fd=fd)

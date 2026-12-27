@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuietMesh authenticated progress publication v1",
+  "description": "Latest nonterminal observations bound to the exact eligible terminal head. Runtime validates OS trust, canonical byte bounds, timestamps, unique scopes and terminal fences. This schema does not authorize delivery.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "source",
+    "stream",
+    "published_at",
+    "terminal_cursor",
+    "terminal_prefix_sha256",
+    "observations"
+  ],
+  "properties": {
+    "schema": {"const": "quietmesh.notification.progress-snapshot.v1"},
+    "source": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,127}$"},
+    "stream": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+    "published_at": {"type": "string", "format": "date-time"},
+    "terminal_cursor": {"type": "integer", "minimum": 0, "maximum": 512},
+    "terminal_prefix_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "observations": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {"$ref": "notification-progress-v1.json"}
+    }
+  }
+}

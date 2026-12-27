@@ -25,6 +25,7 @@ import notification_gotify as gotify
 import notification_journal_audit as journal_audit
 import notification_policy as cadence
 import notification_progress as progress
+import notification_progress_source as progress_source
 import notification_progress_state as progress_state
 import notification_receipts as receipts
 import notification_source as sources
@@ -374,7 +375,8 @@ def safe_failure(exc):
     if isinstance(exc, OSError):
         return f"I/O failure (errno={exc.errno})" if type(exc.errno) is int else "I/O failure"
     if isinstance(exc, trusted_source.TrustHold):
-        return "eligible producer unavailable, stale or inconsistent; no activation"
+        return (trusted_source.failure_reason(exc)
+                or "eligible producer unavailable, stale or inconsistent; no activation")
     if isinstance(exc, journal_audit.AuditHold):
         return "terminal journal unavailable, inconsistent or not in the read-only contract"
     if isinstance(exc, core.EventConflict):
@@ -1195,7 +1197,7 @@ def cutover_snapshot(current):
     # A concurrently developed standalone admission path uses this marker.
     # Never run two ownership schemes against the same durable source cursor.
     if (ELIGIBLE_ROOT / "approval.json").exists() or (ELIGIBLE_ROOT / "approval.json").is_symlink():
-        raise trusted_source.TrustHold("alternate source approval exists")
+        raise trusted_source.TrustHold("alternate_approval")
     return eligible_snapshot(current)
 
 
@@ -1231,6 +1233,22 @@ def trusted_source_review():
     value = eligible_snapshot(current)
     return {"state": "eligible_contract_review", "candidate": trusted_source.candidate(value, current),
             "activation_authorized": False, "production_cursor_advanced": False, "events_enqueued": 0}
+
+
+def trusted_progress_review():
+    """Separate authenticated progress publication; never enable dispatch."""
+    import grp
+    import pwd
+
+    if not ELIGIBLE_ROOT.exists() and not ELIGIBLE_ROOT.is_symlink():
+        return {"state": "producer_not_provisioned", "producer_contract_eligible": False,
+                "activation_authorized": False, "delivery_eligible": False}
+    path = ELIGIBLE_ROOT / "public/progress.json"
+    if not path.exists() and not path.is_symlink():
+        return {"state": "progress_not_provisioned", "producer_contract_eligible": False,
+                "activation_authorized": False, "delivery_eligible": False}
+    return progress_source.review(ELIGIBLE_ROOT, pwd.getpwnam("runner").pw_uid,
+                                  grp.getgrnam("quietmesh-notify").gr_gid, ELIGIBLE_SOURCE, now())
 
 
 def paired_integration_self_test():
@@ -1752,6 +1770,8 @@ if __name__ == "__main__":
             paired_integration_self_test()
         elif sys.argv[1:] == ["trusted-source-review"]:
             print(json.dumps(trusted_source_review(), indent=2))
+        elif sys.argv[1:] == ["trusted-progress-review"]:
+            print(json.dumps(trusted_progress_review(), indent=2))
         elif sys.argv[1:] == ["activation-self-test"]:
             activation_self_test()
         elif sys.argv[1:] in (["prepare-activation"], ["pause-activation"], ["resume-activation"]):
@@ -1887,6 +1907,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary", "paired-integration-self-test", "trusted-source-review", "pair-archive-export", "pair-archive-verify") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary", "paired-integration-self-test", "trusted-source-review", "pair-archive-export", "pair-archive-verify", "activation-self-test", "prepare-activation", "activate-trusted-source", "pause-activation", "resume-activation", "initialize-pending", "verify-paused", "trusted-progress-review") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
