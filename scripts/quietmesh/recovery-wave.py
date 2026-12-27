@@ -457,7 +457,18 @@ def capture_worker(path):
             for row in rows:
                 require(time.time() < approval["expires"], "capture approval expired")
                 note(path, {"phase": "capture", "work_id": row["work_id"], "state": "submitted"})
-                predecessor = capture_pair(path, approval, row, predecessor)
+                try:
+                    predecessor = capture_pair(path, approval, row, predecessor)
+                except Exception:  # noqa: BLE001 - record uncertain native termination
+                    # An interrupted or rejected pair may already have a PBS
+                    # point. Record uncertainty, never invent cleanup or retry.
+                    work_id = row["work_id"]
+                    if not (path / (work_id + ".json")).exists():
+                        hold = {"schema": 1, "run_id": fingerprint({"approval": approval, "work_id": work_id}), "work_id": work_id, "approval_sha256": fingerprint(approval), "row_sha256": fingerprint(row), "at": int(time.time()), "state": "uncertain", "release_authorized": False}
+                        write(path / (work_id + ".hold.json"), json.dumps(hold, sort_keys=True).encode())
+                        subprocess.run(["/usr/local/sbin/quietmesh-terminal-receipts", "import-capture-hold", path.name.removeprefix("capture-") + ":" + work_id], check=False)
+                    note(path, {"phase": "capture", "work_id": work_id, "state": "held", "release_authorized": False})
+                    raise RuntimeError("capture held; reconcile native intent and fence; no retry") from None
                 note(path, {"phase": "capture", "work_id": row["work_id"], "state": "accepted", "release_authorized": False})
                 result = subprocess.run(["/usr/local/sbin/quietmesh-terminal-receipts", "import-capture", path.name.removeprefix("capture-") + ":" + row["work_id"]], check=False)
                 require(result.returncode == 0, "terminal publication held; do not repeat capture")
