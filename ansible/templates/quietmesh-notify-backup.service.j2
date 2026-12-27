@@ -1,0 +1,16 @@
+[Unit]
+Description=QuietMesh independent private notification checkpoint
+After=srv-storage-state.mount quietmesh-notify-send.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/notification_recovery_backup.py backup {{ quietmesh_notify_backup_mount }} {{ quietmesh_notify_backup_uuid }}
+TimeoutStartSec=120
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/storage/state/services/quietmesh-notify/sender {{ quietmesh_notify_backup_mount }}
+InaccessiblePaths=-/srv/storage/state/services/quietmesh-notify/credentials -/srv/storage/state/services/quietmesh-mcp/credentials
+NoNewPrivileges=yes

@@ -1,0 +1,60 @@
+---
+- name: Install opt-in independent QuietMesh notification checkpoint
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Require exact controller inventory
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'r5c'
+          - ansible_connection == 'local'
+    - name: Require deliberate local target and explicit filesystem UUID when configuring backup
+      ansible.builtin.assert:
+        that:
+          - >-
+            (quietmesh_notify_backup_mount | default(''))
+            is match('^/(mnt|srv/backup)/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
+          - "'..' not in (quietmesh_notify_backup_mount | default('')).split('/')"
+          - (quietmesh_notify_backup_uuid | default('')) is match('^[A-Za-z0-9-]{4,64}$')
+      when: >-
+        (quietmesh_notify_backup_mount is defined) or
+        (quietmesh_notify_backup_uuid is defined) or
+        (quietmesh_notify_backup_activate | default(false) | bool)
+    - name: Install independent backup and receipt audit helper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/quietmesh/notification_recovery_backup.py"
+        dest: /usr/local/libexec/notification_recovery_backup.py
+        owner: root
+        group: root
+        mode: '0644'
+    - name: Install opt-in backup units
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      when: quietmesh_notify_backup_mount is defined
+      loop:
+        - quietmesh-notify-backup.service
+        - quietmesh-notify-backup.timer
+    - name: Validate backup unit definitions
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemd-analyze
+          - verify
+          - /etc/systemd/system/quietmesh-notify-backup.service
+          - /etc/systemd/system/quietmesh-notify-backup.timer
+      changed_when: false
+      when: quietmesh_notify_backup_mount is defined
+    - name: Reload systemd definitions without starting services
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: quietmesh_notify_backup_mount is defined
+    - name: Enable recurring backup only on explicit owner request
+      ansible.builtin.systemd_service:
+        name: quietmesh-notify-backup.timer
+        enabled: true
+        state: started
+      when: quietmesh_notify_backup_activate | default(false) | bool
