@@ -145,7 +145,7 @@ def write_item(root, name, raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def finalize(stage, destination, files, metadata, uid=0):
+def finalize(stage, destination, files, metadata, uid=0, *, prepublish=None):
     manifest = {"schema": "quietmesh.notification.independent-backup.v1", "files": files, **metadata}
     raw = (core.encode(manifest) + "\n").encode("utf-8")
     digest = hashlib.sha256(raw).hexdigest()
@@ -156,6 +156,8 @@ def finalize(stage, destination, files, metadata, uid=0):
     verify_bundle(stage, digest, uid)
     for folder in sorted([p for p in stage.rglob("*") if p.is_dir()], key=lambda p: -len(p.parts)) + [stage]:
         sync_dir(folder)
+    if prepublish is not None:
+        prepublish(stage, digest)
     if final.exists() or final.is_symlink():
         verify_bundle(final, digest, uid)
         return {"checkpoint": final.name, "manifest_sha256": digest, "changed": False,
@@ -277,8 +279,16 @@ def backup_locked(destination, sender, runner, reader_gid, mount, expected_uuid)
                 metadata = {"terminal_cursor": result["terminal_cursor"], "progress_mode": progress_name,
                             "journal_records": count, "pair_restore_rehearsed": True,
                             "production_restore": False}
-            require(target_root(mount, expected_uuid) == destination)
-            return finalize(stage, destination, files, metadata)
+            def prepublish(bundle, digest):
+                # Import lazily: the offline reviewer reuses these byte
+                # validators, but does not call the live capture path.
+                import notification_checkpoint_review as review
+
+                review.inspect(bundle, digest)
+                require(target_root(mount, expected_uuid, create=False) == destination)
+
+            require(target_root(mount, expected_uuid, create=False) == destination)
+            return finalize(stage, destination, files, metadata, prepublish=prepublish)
 
 
 def audit_receipt(events, progress_path, receipt_id):

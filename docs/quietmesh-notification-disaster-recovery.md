@@ -71,8 +71,9 @@ prune. Review retention and transfer to a durable independent target before the
 bound. A missing mount must fail without writing to the controller root FS.
 
 After the first successful checkpoint, rerun the playbook with the same target
-and UUID plus `-e quietmesh_notify_backup_activate=true` to enable the daily
-timer. Inspect timer and service result periodically. If maintenance requires
+and UUID plus `-e quietmesh_notify_backup_activate=true` and
+`-e quietmesh_notify_backup_manifest_sha256=EXACT_REVIEWED_DIGEST` to enable the daily
+timer. The playbook rechecks the mounted target and full checkpoint before enabling. Inspect timer and service result periodically. If maintenance requires
 pausing, stop/disable only this backup timer; do not stop notification dispatch.
 A checksum is integrity evidence, not independent authentication of a compromised
 backup target. Keep the reported manifest digest separately.
@@ -128,3 +129,48 @@ backup target or timer configuration:
 
 All audit commands are read-only with respect to delivery and do not send
 a message. If any gate holds, retain the current production controls.
+
+## Offline full checkpoint review
+
+Run from a reviewed repository checkout on the controller after maintenance
+clearance, or on a private workstation using an already copied and protected
+checkpoint. The directory must be owned by the executing user (0700 directories,
+0600 single-link regular files). Use the separately recorded manifest digest:
+
+    python3 -IB scripts/quietmesh/notification_checkpoint_review.py \
+      /absolute/private/checkpoint-DIGEST DIGEST --rehearse
+
+The optional rehearsal copies the pair into disposable local scratch, verifies
+both database projections and fences and removes only that temporary scratch.
+It never touches the archive's parent or production paths. Without
+`--rehearse`, no scratch is created. The reviewer checks the exact allowed
+file inventory, journal sequence and byte IDs/dependency ordering, approved
+source/progress identity, historical publication prefix, cursor, admitted
+events and paired terminal fences. Rehashing mismatched components does not
+make a coherent checkpoint. The producer's full canonical journal schema and
+native source evidence remain parent-owned verification gates. V1 archives
+lack a precise capture timestamp; historical coherence is not proof of
+freshness then or now. Neither this review nor a successful disposable
+rehearsal is a production restore authorization or a phone receipt.
+
+Current pre-cutover pair-only and post-cutover EliteBook pair copies remain
+valid pair archives; do not pass them to this full checkpoint reviewer or
+relabel them as full backups. Preserve the manifest digest separately.
+
+For recovery planning, compare two independently retained full checkpoints:
+
+    python3 -IB scripts/quietmesh/notification_checkpoint_review.py \
+      /absolute/private/older OLD_DIGEST \
+      --later-checkpoint /absolute/private/newer \
+      --later-manifest-sha256 NEW_DIGEST
+
+This reports known newly accepted events, terminal cursor advance, new fences,
+progress baseline changes and changed pause posture without exposing event
+bodies. Regressed or divergent identities, source prefixes, accepted
+settlements, fences or retained progress hold for owner reconciliation (even
+an otherwise legitimate scope retirement may need review). Zero known gaps
+does not prove there were no provider acceptances after the later snapshot.
+Do not use either checkpoint to overwrite live state or rearm a provider.
+Newly created recurring checkpoints also pass the full semantic check before
+atomic publication; a failure leaves no published candidate and no delivery
+is attempted by the verifier.

@@ -13,7 +13,7 @@ On the controller, after merge and approval:
     git pull --ff-only
     ansible-playbook -K ansible/playbooks/quietmesh-notify-backup.yml
 
-Without target variables only the two audit helpers are installed.
+Without target variables only audit helpers are installed.
 
 ## Find real receipt IDs
 
@@ -63,7 +63,10 @@ verify the published bundle and paired DB contents again:
       verify-checkpoint "$MOUNT" "$UUID" "$MANIFEST_SHA256"
 
 Only enable the recurring timer after the owner approves the target and
-both checkpoint creation and verification pass. No automatic prune.
+both checkpoint creation and verification pass. The playbook now requires
+the exact reviewed manifest digest and revalidates target and checkpoint
+coherence before enabling. See the offline full checkpoint review in the
+backup runbook. No automatic prune.
 
 ## Controlled reboot continuity
 
@@ -110,3 +113,33 @@ delivery or absence of all behavior between checkpoints. Preserve the
 phone witness and review ordinary delivery separately. The parent offline
 boot verifier additionally binds the genuine receipt and owner phone witness;
 this live continuity capture is complementary and is not its input format.
+
+## Consolidated maintenance window (prepared, not authorized)
+
+Keep this checklist offline while the storage census is active:
+
+1. Require the storage owner's terminal reconciliation and separate maintenance
+   clearance; coordinate the parent's release and any producer changes. Git
+   merge or an isolated test is not maintenance clearance.
+2. Pin the reviewed ARM main commit and parent release; verify the controller
+   checkout is clean and contains the reviewed helper changes. Retain the
+   previous verified independent pair, operator phone witness and exact source
+   cutoff. No cursor reset, new producer activation or historical replay.
+3. Install the audit and backup helpers only using the playbook above, without
+   target or activation variables. This does not restart the MCP tunnel or
+   notification timers. Run the read-only controller acceptance and layout
+   review; resolve unexpected holds before any further step.
+4. If an independent mounted target has been explicitly approved, run the
+   target review, configure backup without activation, create one checkpoint,
+   retain its manifest digest separately and complete the full checkpoint
+   review and disposable rehearsal. Only then enable the recurring timer
+   with the exact digest. Do not activate a timer using a pair-only archive.
+5. Keep the genuine prospective progress/terminal phone and replay gate tied
+   to real authorized work. No new operation solely to generate a notification.
+6. If separately approved, use the pre/post boot continuity checklist above.
+   Do not combine an unresolved producer cutover, state migration or restore
+   with the reboot. Roll forward only after checks; retain prior evidence
+   and stop on ambiguous state rather than automatically restoring older data.
+
+No change is needed to the active PVE census, its legacy lock, or its reviewed
+future /srv paths. Source and destination ownership remain different concerns.
