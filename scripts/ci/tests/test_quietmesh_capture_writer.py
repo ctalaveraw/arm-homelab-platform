@@ -1,10 +1,10 @@
 """Offline operator capture workflow checks."""
 import importlib.util
-import unittest
 import json
 import tempfile
-from types import SimpleNamespace
+import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("recovery_wave", Path(__file__).resolve().parents[2] / "quietmesh/recovery-wave.py")
