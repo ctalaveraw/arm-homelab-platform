@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -14,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 # The deployment uses Python isolated mode (-I), so import only the sibling
@@ -324,6 +326,8 @@ def safe_failure(exc):
         return f"HTTP failure (status={exc.code})"
     if isinstance(exc, urllib.error.URLError):
         return "Gotify connection failure"
+    if isinstance(exc, SenderBusy):
+        return "sender busy; retry later"
     if isinstance(exc, PermissionError):
         return "filesystem permission denied"
     if isinstance(exc, TimeoutError):
@@ -704,6 +708,105 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
     return True
 
 
+class SenderBusy(ValueError):
+    """Another sender or operator retry owns the local delivery lock."""
+
+
+@contextmanager
+def sender_lock(state_path):
+    """Controller-only POSIX lock, held through provider I/O and final commit."""
+    import fcntl
+
+    lock_path = state_path.with_name(state_path.name + ".lock")
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(lock_path, flags, 0o600), "r+b") as lock:
+        info = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size != 0):
+            raise ValueError("unsafe sender lock")
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SenderBusy("sender busy") from exc
+        yield
+
+
+def rearm_decision(state, value, current):
+    """Only a matching, fresh, still meaningful observation may be rearmed."""
+    pending = state["pending"]
+    if pending is not None:
+        if cadence.retry_decision(pending, current) != "exhausted":
+            return "pending_active"
+        exhausted = pending
+    else:
+        exhausted = state.get("exhausted")
+    if exhausted is None:
+        return "not_exhausted"
+    if value["state"] != "observed":
+        return "fresh_observation_required"
+    if meaningful_change(value, exhausted["value"]):
+        return "observation_changed"
+    if not (meaningful_change(value, state["last"]) or important_transition(value, state["last"])):
+        return "already_accepted"
+    return "eligible"
+
+
+def rearm_sampled(state_path, sample_path, current):
+    """Clear only the matching exhaustion fence; the timer renders fresh data."""
+    with sender_lock(state_path):
+        state = read_json(state_path)
+        _, value = read_effective(sample_path, current)
+        decision = rearm_decision(state, value, current)
+        if decision != "eligible":
+            return decision
+        state.pop("exhausted", None)
+        state["pending"] = None
+        write_json(state_path, state, 0o600)
+        return "rearmed"
+
+
+def delivery_health_self_test():
+    """Isolated state fixture; no host sample, production ledger or provider."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        state, sample, events = root / "state", root / "sample", root / "events"
+        current = 1798271000
+        stamp = dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat()
+        data = {"schema": 1, "state": "observed", "release_authorized": False,
+                "sampled_at": current, "pve_observed_at": stamp, "pbs_observed_at": stamp,
+                "plan_id": "a" * 64, "phases": dict.fromkeys(PHASES, 0),
+                "jobs": {target: {"state": "observed", "hold": 0, "accepted": 0}
+                         for target in ("pve", "pbs")}, "admission_all_fit": True}
+        value = effective(data, current)
+        write_json(sample, data, 0o640)
+        write_json(state, {"last": None, "pending": None,
+                           "exhausted": {"value": value, "attempts": 6}}, 0o600)
+        before = state.read_bytes()
+        report = diagnose(state, sample, events, current)
+        if (report["status_rearm_decision"] != "eligible" or state.read_bytes() != before
+                or events.exists()):
+            raise ValueError("health fixture failed")
+        if rearm_sampled(state, sample, current) != "rearmed":
+            raise ValueError("rearm fixture failed")
+        if rearm_sampled(state, sample, current) != "not_exhausted":
+            raise ValueError("repeated rearm fixture failed")
+        sent = []
+        if not reconcile(state, sample, current, sent.append) or len(sent) != 1:
+            raise ValueError("fresh status fixture failed")
+        if diagnose(state, sample, events, current)["status_decision"] != "unchanged":
+            raise ValueError("accepted status fixture failed")
+        core.enqueue(events, test_event(current), current)
+        before = events.read_bytes()
+        health = core.inspect(events, current + 1)
+        if (health["ready"] != 1 or health["waiting"] != 0
+                or health["oldest_pending_age_seconds"] != 1
+                or health["ledger_remaining"] != core.MAX_EVENTS - 1
+                or events.read_bytes() != before):
+            raise ValueError("ledger health fixture failed")
+    print("PASS isolated delivery health and guarded sampled rearm; no production writes or delivery")
+
+
 def preview(profile):
     """Inspect the real current feed without delivery, credentials or state writes."""
     try:
@@ -716,12 +819,12 @@ def preview(profile):
 
 
 def diagnose(state_path, sample_path, event_path, current, policy="normal", minutes=cadence.DEFAULT_MINUTES):
-    """Redacted diagnostics only: no credentials, payloads, IDs or state writes."""
+    """Redacted diagnostics: bounded exhausted IDs, no credentials or payloads."""
     if policy not in POLICIES:
         raise ValueError("invalid notification policy")
     data, value = read_effective(sample_path, current)
     report = {"feed": value["state"], "policy": policy,
-              "explicit_events": core.inspect(event_path),
+              "explicit_events": core.inspect(event_path, current),
               "progress_interval_seconds": cadence.interval_seconds(minutes)}
     sampled = data.get("sampled_at")
     if type(sampled) in (float, int):
@@ -749,6 +852,11 @@ def diagnose(state_path, sample_path, event_path, current, policy="normal", minu
     report["status_retry_state"] = retry
     report["status_retry_attempts"] = cadence.retry_metadata(pending)[0] if pending is not None else 0
     report["status_exhausted"] = exhausted is not None or retry == "exhausted"
+    report["status_retry_in_seconds"] = (
+        max(0, math.ceil(cadence.retry_metadata(pending)[1] - current))
+        if retry in ("waiting", "ready") else None
+    )
+    report["status_rearm_decision"] = rearm_decision(state, value, current)
     blocked = (
         retry == "exhausted" and not meaningful_change(value, pending["value"])
         or exhausted is not None and not meaningful_change(value, exhausted["value"])
@@ -874,18 +982,19 @@ def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES):
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
     token = (creds / "token").read_text().removesuffix("\n")
-    current = now()
     def post(payload):
         deliver(origin, token, payload)
 
-    # Explicit terminal/hold/action events always precede sampled progress and
-    # bypass quiet/normal coalescing. Failed entries back off independently.
-    outcome = core.dispatch_one(EVENTS, current, lambda presentation: post(gotify_payload(presentation)))
-    if outcome == "accepted":
-        print("Explicit notification: provider accepted")
-        return
-    changed = reconcile(STATE, SAMPLE, current, post, profile, policy, minutes)
-    print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
+    with sender_lock(STATE):
+        current = now()
+        # Explicit terminal/hold/action events always precede sampled progress and
+        # bypass quiet/normal coalescing. Failed entries back off independently.
+        outcome = core.dispatch_one(EVENTS, current, lambda presentation: post(gotify_payload(presentation)))
+        if outcome == "accepted":
+            print("Explicit notification: provider accepted")
+            return
+        changed = reconcile(STATE, SAMPLE, current, post, profile, policy, minutes)
+        print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
 
 
 if __name__ == "__main__":
@@ -903,6 +1012,14 @@ if __name__ == "__main__":
             journal_audit.self_test()
         elif sys.argv[1:] == ["journal-audit"]:
             print(json.dumps(asyncio.run(query_terminal_journal()), indent=2))
+        elif sys.argv[1:] == ["delivery-health-self-test"]:
+            delivery_health_self_test()
+        elif sys.argv[1:] == ["rearm-sampled"]:
+            require_state_mount()
+            result = rearm_sampled(STATE, SAMPLE, now())
+            print("Sampled notification:", result)
+            if result != "rearmed":
+                sys.exit(1)
         elif sys.argv[1:] == ["policy-self-test"]:
             cadence.self_test()
         elif sys.argv[1:] == ["source-self-test"]:
@@ -927,7 +1044,8 @@ if __name__ == "__main__":
                 print(json.dumps(enqueue_receipts(batch, since, profile, current), sort_keys=True))
         elif len(sys.argv) == 3 and sys.argv[1] == "retry":
             require_state_mount()
-            core.retry_exhausted(EVENTS, sys.argv[2], now())
+            with sender_lock(STATE):
+                core.retry_exhausted(EVENTS, sys.argv[2], now())
             print("Explicit notification: retry queued")
         elif len(sys.argv) in (2, 3, 4) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
@@ -952,6 +1070,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
