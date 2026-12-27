@@ -10,6 +10,9 @@ import math
 import re
 import sqlite3
 import uuid
+from collections.abc import Callable
+
+from notification_provider import Presentation
 
 SCHEMA = "quietmesh.notification.v2"
 MAX_EVENT_BYTES = 16384
@@ -135,7 +138,7 @@ def load_event(raw):
     return result
 
 
-def render(event, profile="concise"):
+def render(event, profile="concise") -> Presentation:
     """Provider-neutral human/machine presentation, not a provider payload."""
     validate(event)
     if profile not in PROFILES:
@@ -229,7 +232,7 @@ def enqueue(path, event, current, profile="concise"):
     return enqueue_batch(path, [event], current, profile)["created"] == 1
 
 
-def dispatch_one(path, current, send):
+def dispatch_one(path, current, send: Callable[[Presentation], None]):
     """Process one eligible event. One scheduler-owned sender only.
 
     Provider acceptance is not device receipt. Crash after provider acceptance

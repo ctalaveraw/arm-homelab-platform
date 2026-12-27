@@ -203,17 +203,17 @@ class NotifyTests(unittest.TestCase):
                          "filesystem permission denied")
         self.assertEqual(notify.safe_failure(OSError(5, "secret")), "I/O failure (errno=5)")
         self.assertEqual(notify.safe_failure(ValueError("secret")), "input or status validation failed")
-        error = notify.urllib.error.HTTPError("https://secret", 401, "secret", {}, None)
+        error = notify.gotify.urllib.error.HTTPError("https://secret", 401, "secret", {}, None)
         self.assertEqual(notify.safe_failure(error), "HTTP failure (status=401)")
         self.assertEqual(notify.safe_failure(TimeoutError("secret")), "operation timed out")
 
     def test_opaque_token_header(self):
         # Synthetic credential with punctuation; never use actual credentials.
         token = "A+example.token!~$%&=/-_"
-        with patch.object(notify.urllib.request, "build_opener") as opener:
+        with patch.object(notify.gotify.urllib.request, "build_opener") as opener:
             response = opener.return_value.open.return_value.__enter__.return_value
             response.status = 200
-            notify.deliver("https://gotify.example", token, {"title": "fixture", "message": "body", "priority": 4})
+            notify.gotify.deliver("https://gotify.example", token, {"title": "fixture", "message": "body", "priority": 4})
             request = opener.return_value.open.call_args.args[0]
             self.assertEqual(request.get_header("X-gotify-key"), token)
             self.assertEqual(request.full_url, "https://gotify.example/message")
@@ -221,25 +221,53 @@ class NotifyTests(unittest.TestCase):
     def test_token_rejects_header_injection(self):
         for value in ("", "a b", "a\t", "a\r\nX-Injected: yes", "a\n",
                       "a\x00", "a\x7f", "a\u00e9", "a" * 1025, None):
-            with self.subTest(value=repr(value)), self.assertRaises(notify.TokenFormatError):
-                notify.validate_token(value)
-        self.assertEqual(notify.validate_token("A"), "A")
-        self.assertEqual(notify.safe_failure(notify.TokenFormatError("private")),
+            with self.subTest(value=repr(value)), self.assertRaises(notify.gotify.TokenFormatError):
+                notify.gotify.validate_token(value)
+        self.assertEqual(notify.gotify.validate_token("A"), "A")
+        self.assertEqual(notify.safe_failure(notify.gotify.TokenFormatError("private")),
                          "invalid Gotify application token format")
 
     def test_endpoint_policy(self):
-        self.assertEqual(notify.endpoint("https://gotify.example"), "https://gotify.example/message")
+        self.assertEqual(notify.gotify.endpoint("https://gotify.example"), "https://gotify.example/message")
         for value in ("http://gotify.example:8080", "http://127.0.0.1:80",
                       "https://user:secret@example", "https://example?token=secret"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                notify.endpoint(value)
-        with patch.object(notify.subprocess, "run") as run:
+                notify.gotify.endpoint(value)
+        with patch.object(notify.gotify.subprocess, "run") as run:
             run.return_value.stdout = b'[{"type":"local"}]'
-            self.assertEqual(notify.endpoint("http://10.0.0.50:8080"),
+            self.assertEqual(notify.gotify.endpoint("http://10.0.0.50:8080"),
                              "http://10.0.0.50:8080/message")
             run.return_value.stdout = b'[{"type":"unicast"}]'
             with self.assertRaises(ValueError):
-                notify.endpoint("http://10.0.0.51:8080")
+                notify.gotify.endpoint("http://10.0.0.51:8080")
+
+    def test_gotify_provider_wire_mapping_and_legacy_compatibility(self):
+        provider = notify.gotify.GotifyProvider("https://fixture.invalid", "synthetic")
+        with patch.object(notify.gotify, "deliver") as deliver:
+            for severity, priority in (("debug", 1), ("info", 4), ("warning", 6),
+                                       ("error", 8), ("critical", 10)):
+                provider.send({"title": "Title", "body": "Body", "severity": severity})
+                self.assertEqual(deliver.call_args.args[2],
+                                 {"title": "Title", "message": "Body", "priority": priority})
+            legacy = {"title": "QuietMesh recovery", "message": "legacy pending", "priority": 5}
+            provider.send_legacy_sample(legacy)
+            self.assertEqual(deliver.call_args.args[2], legacy)
+            self.assertEqual(deliver.call_count, 6)
+
+    def test_gotify_rejects_non_200_and_disables_redirect_proxy(self):
+        provider = notify.gotify.GotifyProvider("https://fixture.invalid", "synthetic")
+        with patch.object(notify.gotify.urllib.request, "build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.status = 202
+            with self.assertRaises(ValueError):
+                provider.send({"title": "Title", "body": "Body", "severity": "info"})
+            proxy, redirect = opener.call_args.args
+            self.assertEqual(proxy.proxies, {})
+            self.assertIsInstance(redirect, notify.gotify.NoRedirect)
+            self.assertIsNone(redirect.redirect_request(None, None, 302, None, {}, "https://other.invalid"))
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 10)
+
 
 
 def admission_fixture():
@@ -352,12 +380,56 @@ class ExplicitEventTests(unittest.TestCase):
             patch.object(notify, "SAMPLE", sample),
             patch.object(notify, "now", return_value=NOW),
             patch.dict(notify.os.environ, {"CREDENTIALS_DIRECTORY": str(creds)}),
-            patch.object(notify, "deliver") as deliver,
+            patch.object(notify.gotify, "deliver") as deliver,
             patch.object(notify, "reconcile") as reconcile,
         ):
             notify.sender(policy="quiet")
             self.assertIn("7 of 7", deliver.call_args.args[2]["message"])
             reconcile.assert_not_called()
+
+    def test_alternate_provider_cycle_needs_no_gotify_credentials(self):
+        state, sample = self.root / "state", self.root / "sample"
+        self.core.enqueue(self.queue, admission_fixture(), NOW)
+        class MemoryProvider:
+            def __init__(self):
+                self.accepted = []
+
+            def send(self, presentation):
+                self.accepted.append(presentation)
+
+        provider = MemoryProvider()
+        with (
+            patch.object(notify, "EVENTS", self.queue),
+            patch.object(notify, "STATE", state),
+            patch.object(notify, "SAMPLE", sample),
+            patch.object(notify, "now", return_value=NOW),
+            patch.dict(notify.os.environ, {}, clear=True),
+            patch.object(notify.gotify, "deliver") as deliver,
+            patch.object(notify, "reconcile") as reconcile,
+        ):
+            notify.delivery_cycle(provider, lambda _: self.fail("legacy path reached"), policy="quiet")
+            self.assertEqual(len(provider.accepted), 1)
+            self.assertIn("7 of 7", provider.accepted[0]["body"])
+            self.assertEqual(set(provider.accepted[0]), {"title", "body", "severity"})
+            deliver.assert_not_called()
+            reconcile.assert_not_called()
+        self.assertEqual(self.core.inspect(self.queue)["accepted"], 1)
+
+    def test_gotify_failed_acceptance_preserves_explicit_retry_budget(self):
+        self.core.enqueue(self.queue, admission_fixture(), NOW)
+        provider = notify.gotify.GotifyProvider("https://fixture.invalid", "synthetic")
+        with patch.object(notify.gotify.urllib.request, "build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.status = 202
+            with self.assertRaises(ValueError):
+                self.core.dispatch_one(self.queue, NOW, provider.send)
+            self.assertEqual(self.core.inspect(self.queue, NOW)["waiting"], 1)
+            self.assertEqual(self.core.inspect(self.queue)["accepted"], 0)
+            self.assertEqual(self.core.dispatch_one(self.queue, NOW + 59, provider.send), "waiting")
+            response.status = 200
+            self.assertEqual(self.core.dispatch_one(self.queue, NOW + 60, provider.send), "accepted")
+            self.assertEqual(opener.return_value.open.call_count, 2)
+            self.assertEqual(self.core.inspect(self.queue)["accepted"], 1)
 
     def test_stale_routine_superseded_and_diagnosis_readonly(self):
         sample, state = self.root / "sample", self.root / "state"

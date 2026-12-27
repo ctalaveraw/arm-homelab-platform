@@ -2,7 +2,6 @@
 
 import asyncio
 import datetime as dt
-import ipaddress
 import json
 import math
 import os
@@ -11,9 +10,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,10 +18,12 @@ from pathlib import Path
 # module installed alongside this root-owned script, never the working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notification_core as core
+import notification_gotify as gotify
 import notification_journal_audit as journal_audit
 import notification_policy as cadence
 import notification_receipts as receipts
 import notification_source as sources
+from notification_provider import DeliveryProvider, Presentation
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
@@ -307,25 +305,11 @@ def now():
     return dt.datetime.now(dt.timezone.utc).timestamp()
 
 
-class TokenFormatError(ValueError):
-    """Credential cannot be safely represented as one HTTP header value."""
-
-
-def validate_token(token):
-    # Gotify application tokens are opaque; do not assume URL-safe alphabet.
-    # Accept visible ASCII only, rejecting whitespace and control characters
-    # (including CR/LF) before building the HTTP header.
-    if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,1024}", token):
-        raise TokenFormatError("invalid Gotify application token")
-    return token
-
-
 def safe_failure(exc):
     """Return only fixed categories and numeric status; never exception text."""
-    if isinstance(exc, urllib.error.HTTPError):
-        return f"HTTP failure (status={exc.code})"
-    if isinstance(exc, urllib.error.URLError):
-        return "Gotify connection failure"
+    provider_category = gotify.failure_category(exc)
+    if provider_category is not None:
+        return provider_category
     if isinstance(exc, SenderBusy):
         return "sender busy; retry later"
     if isinstance(exc, PermissionError):
@@ -340,8 +324,6 @@ def safe_failure(exc):
         return "explicit event ID conflicts with recorded content"
     if isinstance(exc, core.LedgerFull):
         return "explicit event ledger full; operator maintenance required"
-    if isinstance(exc, TokenFormatError):
-        return "invalid Gotify application token format"
     if isinstance(exc, ValueError):
         return "input or status validation failed"
     return "unexpected operation failure"
@@ -398,7 +380,6 @@ def effective(data, current):
 
 
 PROFILES = core.PROFILES
-PRIORITIES = {"debug": 1, "info": 4, "warning": 6, "error": 8, "critical": 10}
 POLICIES = cadence.POLICIES
 PHASE_LABELS = {
     "census_required": "Census needed",
@@ -495,8 +476,8 @@ def notification_event(value, data, previous=None, current=None):
     return event
 
 
-def render_event(event, profile="concise"):
-    """Legacy v1 status presentation and Gotify payload adapter."""
+def render_status(event, profile="concise") -> Presentation:
+    """Provider-neutral v1 sampled status presentation."""
     if profile not in PROFILES:
         raise ValueError("unknown notification profile")
     if profile == "json":
@@ -516,50 +497,14 @@ def render_event(event, profile="concise"):
         body = "\n".join(lines)
     return {
         "title": f"{event['service']} · {event['headline']}",
-        "message": body,
-        "priority": PRIORITIES[event["severity"]],
+        "body": body,
+        "severity": event["severity"],
     }
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def endpoint(origin):
-    url = urllib.parse.urlsplit(origin)
-    if (url.username or url.password or url.query or url.fragment
-            or url.path not in ("", "/") or not url.hostname):
-        raise ValueError("invalid Gotify origin")
-    if url.scheme == "http":
-        # Existing Gotify is bound to the controller LAN address. Permit HTTP
-        # only to a numeric IPv4 address that the kernel routes locally.
-        ip = ipaddress.IPv4Address(url.hostname)
-        if url.port != 8080:
-            raise ValueError("unexpected local Gotify port")
-        route = subprocess.run(
-            ["/usr/sbin/ip", "-j", "route", "get", str(ip)],
-            capture_output=True, check=True, timeout=5,
-        )
-        if json.loads(route.stdout)[0].get("type") != "local":
-            raise ValueError("Gotify HTTP must stay on this host")
-    elif url.scheme != "https":
-        raise ValueError("Gotify requires HTTPS or local HTTP")
-    return origin.rstrip("/") + "/message"
-
-
-def deliver(origin, token, payload):
-    token = validate_token(token)
-    request = urllib.request.Request(
-        endpoint(origin),
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "X-Gotify-Key": token},
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(request, timeout=10) as response:
-        if response.status != 200:
-            raise ValueError("Gotify delivery rejected")
+def render_event(event, profile="concise"):
+    """Compatibility serializer for the existing v1 persisted payload."""
+    return gotify.payload(render_status(event, profile))
 
 
 def important_transition(value, previous):
@@ -872,11 +817,6 @@ def diagnose(state_path, sample_path, event_path, current, policy="normal", minu
     return report
 
 
-def gotify_payload(presentation):
-    return {"title": presentation["title"], "message": presentation["body"],
-            "priority": PRIORITIES[presentation["severity"]]}
-
-
 def require_state_mount():
     result = subprocess.run(
         ["/usr/bin/findmnt", "-kn", "-M", "/srv/storage/state", "-t", "ext4", "-o", "LABEL"],
@@ -977,24 +917,58 @@ def source_self_test():
 
 
 
+def delivery_cycle(provider: DeliveryProvider, legacy_status_send, profile="concise",
+                   policy="normal", minutes=cadence.DEFAULT_MINUTES):
+    """Orchestrate one tick; the v1 persisted wire format is isolated separately."""
+    cadence.interval_seconds(minutes)
+    with sender_lock(STATE):
+        current = now()
+        # Explicit terminal/hold/action events always precede sampled progress and
+        # bypass quiet/normal coalescing. Failed entries back off independently.
+        outcome = core.dispatch_one(EVENTS, current, provider.send)
+        if outcome == "accepted":
+            print("Explicit notification: provider accepted")
+            return
+        changed = reconcile(STATE, SAMPLE, current, legacy_status_send, profile, policy, minutes)
+        print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
+
+
 def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES):
     cadence.interval_seconds(minutes)
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
     token = (creds / "token").read_text().removesuffix("\n")
-    def post(payload):
-        deliver(origin, token, payload)
+    provider = gotify.GotifyProvider(origin, token)
+    delivery_cycle(provider, provider.send_legacy_sample, profile, policy, minutes)
 
-    with sender_lock(STATE):
-        current = now()
-        # Explicit terminal/hold/action events always precede sampled progress and
-        # bypass quiet/normal coalescing. Failed entries back off independently.
-        outcome = core.dispatch_one(EVENTS, current, lambda presentation: post(gotify_payload(presentation)))
-        if outcome == "accepted":
-            print("Explicit notification: provider accepted")
-            return
-        changed = reconcile(STATE, SAMPLE, current, post, profile, policy, minutes)
-        print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
+
+def provider_self_test():
+    """Offline alternate provider and Gotify serialization; no network or credentials."""
+    class MemoryProvider:
+        def __init__(self):
+            self.accepted = []
+
+        def send(self, presentation):
+            self.accepted.append(presentation)
+
+    current = 1798271000
+    event = test_event(current)
+    provider = MemoryProvider()
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "events"
+        core.enqueue(path, event, current, "json")
+        if core.dispatch_one(path, current, provider.send) != "accepted":
+            raise ValueError("provider contract fixture failed")
+        if (len(provider.accepted) != 1
+                or json.loads(provider.accepted[0]["body"]) != event
+                or core.inspect(path)["accepted"] != 1):
+            raise ValueError("alternate provider fixture failed")
+        presentation = provider.accepted[0]
+        wire = gotify.payload(presentation)
+        if wire != {"title": presentation["title"], "message": presentation["body"],
+                    "priority": 4}:
+            raise ValueError("Gotify mapping fixture failed")
+    print("PASS isolated provider contract and Gotify mapping; no network, credentials or delivery")
 
 
 if __name__ == "__main__":
@@ -1012,6 +986,8 @@ if __name__ == "__main__":
             journal_audit.self_test()
         elif sys.argv[1:] == ["journal-audit"]:
             print(json.dumps(asyncio.run(query_terminal_journal()), indent=2))
+        elif sys.argv[1:] == ["provider-self-test"]:
+            provider_self_test()
         elif sys.argv[1:] == ["delivery-health-self-test"]:
             delivery_health_self_test()
         elif sys.argv[1:] == ["rearm-sampled"]:
@@ -1070,6 +1046,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
