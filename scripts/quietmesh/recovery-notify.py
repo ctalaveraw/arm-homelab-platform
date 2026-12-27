@@ -24,6 +24,7 @@ import notification_gotify as gotify
 import notification_journal_audit as journal_audit
 import notification_policy as cadence
 import notification_progress as progress
+import notification_progress_state as progress_state
 import notification_receipts as receipts
 import notification_source as sources
 from notification_provider import DeliveryProvider, Presentation, validate_presentation
@@ -35,6 +36,7 @@ JOURNAL_HEAD = BASE / "feed/terminal-journal-head.json"
 STATE = BASE / "sender/state.json"
 EVENTS = BASE / "sender/events-v2.sqlite3"
 ARCHIVES = BASE / "sender/archives"
+PROGRESS_STATE = BASE / "sender/progress-v1.sqlite3"
 PHASES = (
     "census_required", "historical_byte_match", "archive_qualification_required",
     "capture_admission_required", "admission_observed_recheck_required",
@@ -1314,6 +1316,47 @@ def integration_self_test():
     print("PASS isolated source cutoff, retry, archive/restore, replay and provider-neutral drain; no production delivery")
 
 
+def progress_state_self_test():
+    """Temporary durable operation state, restart replay and terminal fence."""
+    current = 1798271000
+    first = {"schema": progress.SCHEMA, "source": "fixture.progress", "operation_id": "copy-one",
+             "correlation_id": "fixture-correlation", "attempt": 1, "phase": "copy",
+             "phase_label": "Copying", "sequence": 1, "service": "Fixture",
+             "subject": "Synthetic data", "state": "running", "unit": "items",
+             "completed": 10, "total": 100,
+             "observed_at": dt.datetime.fromtimestamp(current - 60, dt.timezone.utc).isoformat(),
+             "emitted_at": dt.datetime.fromtimestamp(current - 60, dt.timezone.utc).isoformat(),
+             "evidence": [{"source": "fixture.progress", "reference": "isolated fixture"}]}
+    second = dict(first, completed=30, sequence=2,
+                  observed_at=dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat(),
+                  emitted_at=dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat())
+    other = dict(first, operation_id="copy-two")
+    with tempfile.TemporaryDirectory(prefix="quietmesh-progress-state-") as directory:
+        path = Path(directory) / "progress.sqlite3"
+        if progress_state.inspect(path)["state"] != "not_initialized" or path.exists():
+            raise ValueError("progress state initialization fixture failed")
+        progress_state.record(path, first, current - 60)
+        if not progress_state.record_acceptance(path, first, current - 60, current):
+            raise ValueError("progress acceptance fixture failed")
+        progress_state.record(path, other, current)
+        recorded = progress_state.record(path, second, current, milestone_percent=10)
+        replay = progress_state.record(path, second, current, milestone_percent=10)
+        if (recorded["preview"] != replay["preview"] or replay["state"] != "replayed"
+                or replay["preview"]["milestones_crossed"] != [20, 30]):
+            raise ValueError("durable progress replay fixture failed")
+        receipt = {name: first[name] for name in progress_state.ATTEMPT_KEYS}
+        receipt.update(receipt_id="fixture-terminal", outcome="completed", occurred_at=second["observed_at"])
+        progress_state.fence_attempt(path, receipt, current)
+        if (progress_state.record(path, second, current)["state"] != "terminal_fenced"
+                or progress_state.record(path, other, current)["state"] != "replayed"
+                or progress_state.record(path, dict(second, attempt=2), current)["state"] != "recorded"):
+            raise ValueError("progress terminal fence fixture failed")
+        report = progress_state.inspect(path)
+        if report["scopes"] != 3 or report["fenced_scopes"] != 1 or report["delivery_eligible"]:
+            raise ValueError("progress state inspection fixture failed")
+    print("PASS isolated durable progress baselines, concurrent scopes, replay and terminal fence; no delivery attempted")
+
+
 def readiness_self_test():
     """Synthetic head, shadow prefix, freshness and loaded settings only."""
     stamp = "2026-12-26T00:00:00Z"
@@ -1357,6 +1400,8 @@ if __name__ == "__main__":
             require_state_mount()
             previous = read_shadow_checkpoint(SHADOW)
             print(json.dumps(asyncio.run(query_terminal_journal(previous, cutover=True)), indent=2))
+        elif sys.argv[1:] == ["progress-state-self-test"]:
+            progress_state_self_test()
         elif sys.argv[1:] == ["progress-self-test"]:
             progress.self_test()
         elif len(sys.argv) in (2, 3) and sys.argv[1] == "preview-progress":
@@ -1436,7 +1481,8 @@ if __name__ == "__main__":
             profile, policy, minutes, milestone = deployed_settings()
             report = diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone, JOURNAL_HEAD)
             print(json.dumps({**report, "settings_source": "loaded_systemd_execstart",
-                              "profile": profile, "archive_inventory": archive.inspect(ARCHIVES)}, indent=2))
+                              "profile": profile, "archive_inventory": archive.inspect(ARCHIVES),
+                              "progress_state_inventory": progress_state.inspect(PROGRESS_STATE)}, indent=2))
         elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
             minutes = int(sys.argv[3]) if len(sys.argv) >= 4 else cadence.DEFAULT_MINUTES
@@ -1462,6 +1508,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

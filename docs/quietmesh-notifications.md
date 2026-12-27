@@ -949,3 +949,51 @@ No progress source or timer is enabled here, no sampled status behavior
 changes, and no routine/terminal notification is sent. Actual upstream
 production, authentication, per-operation durable state, and live delivery
 acceptance require a separate reviewed integration.
+
+### Durable correlated progress baselines (isolated integration boundary)
+
+The portable `notification_progress_state.py` module stores progress in an
+independent SQLite database, separate from the explicit event outbox and
+sampled recovery status. Future authenticated adapters can call its
+transactional primitives; no existing production caller writes this
+database. The controller diagnostic reports only redacted counts,
+capacities and readiness for the reserved private sender path
+`sender/progress-v1.sqlite3`. Missing state is `not_initialized`, not a
+failure. The acceptance fixture uses a disposable database:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-progress-state
+
+State is scoped by source, operation ID, correlation ID, attempt, phase and
+unit. Interleaved operations retain independent latest/adjacent observations
+and accepted baselines. Exact latest replay after restart reuses the
+persisted adjacent sample rather than manufacturing a new rate. A stale,
+conflicting, regressed or out-of-order observation cannot replace the last
+good sample. A denominator change clears both counter baselines, including
+the accepted counter, but retains the acceptance time for cooldown. Even
+changing back to a previous total cannot resurrect an old milestone baseline.
+Phase scopes are independent: a future producer must explicitly define phase
+lifecycle and retirement; this module does not infer it from arrival order.
+
+Only a trusted future sender can assert provider acceptance, and only for
+the exact stored latest observation; repeats are idempotent and cannot move
+the original accepted time. Superseded or fenced acknowledgement holds.
+The future dispatch integration must serialize actual provider I/O against
+observation/acknowledgement changes and separately implement durable pending
+presentation/retry handling. Acceptance does not prove receipt on a device.
+
+An explicit immutable terminal receipt can fence every phase/unit of one
+exact operation attempt, including future-arriving progress for that
+attempt. A different attempt is not suppressed by the old fence. Conflicting
+terminal receipts or reuse of a receipt ID within a source hold. Only the
+future authenticated terminal adapter may invoke fencing after validating
+the receipt and terminal outcome; the fence itself is not evidence
+verification, terminal event admission or authorization. A progress count
+of 100% never creates a fence. No actual source activation, provider call,
+terminal notification or timer change takes place in this increment.
+
+Limits: 256 retained scopes, 256 terminal fences and a 32 MiB database cap;
+capacity exhaustion fails closed without pruning. State is private (0600
+and single link on POSIX); caller must use a private directory. No automatic
+archive/purge, compaction, phase retirement or production restore is supplied.
+The existing explicit ledger archive does not cover this separately reserved
+database; a reviewed backup/restore policy is required before live routing.

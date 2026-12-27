@@ -1,0 +1,273 @@
+"""Bounded durable progress baselines and terminal suppression, no live routing.
+
+Only an authenticated future adapter may call these primitives. An acceptance
+call is the caller's assertion of provider acceptance, not device receipt.
+There is no credential, scheduler, infrastructure or transport dependency.
+"""
+import json
+import math
+import os
+import sqlite3
+import stat
+from contextlib import closing
+
+import notification_core as core
+import notification_policy as policy
+import notification_progress as progress
+
+VERSION = 1
+MAX_SCOPES = 256
+MAX_FENCES = 256
+MAX_DB_BYTES = 32 * 1024 * 1024
+ATTEMPT_KEYS = ("source", "operation_id", "correlation_id", "attempt")
+
+
+class ProgressHold(ValueError):
+    """Invalid, conflicting or exhausted progress state; do not advance."""
+
+
+def require(condition):
+    if not condition:
+        raise ProgressHold("operation progress state held")
+
+
+def key(observation, names):
+    return core.encode([observation[name] for name in names])
+
+
+def private_file(path):
+    require(path.is_file() and not path.is_symlink())
+    if os.name == "posix":
+        info = path.stat()
+        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+
+
+def schema_check(db):
+    require(db.execute("PRAGMA user_version").fetchone()[0] == VERSION)
+    require({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE sql IS NOT NULL")}
+            == {"scopes", "fences"})
+    require(db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+            <= MAX_DB_BYTES)
+    for table, columns in (("scopes", ("scope", "attempt_key", "latest", "prior", "accepted", "last_accepted_at")),
+                           ("fences", ("attempt_key", "source_receipt", "receipt"))):
+        info = db.execute(f"PRAGMA table_info({table})").fetchall()
+        require(tuple(row[1] for row in info) == columns and tuple(row[5] for row in info)
+                == (1, *([0] * (len(columns) - 1))))
+    require(db.execute("SELECT count(*) FROM scopes").fetchone()[0] <= MAX_SCOPES)
+    require(db.execute("SELECT count(*) FROM fences").fetchone()[0] <= MAX_FENCES)
+
+
+def connect(path):
+    """Create only for explicit primitive calls; private caller-owned location."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    private_file(path)
+    db = sqlite3.connect(path, timeout=5)
+    try:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            require(not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone())
+            db.execute("""CREATE TABLE scopes (
+                scope TEXT PRIMARY KEY, attempt_key TEXT NOT NULL, latest TEXT NOT NULL,
+                prior TEXT, accepted TEXT, last_accepted_at REAL
+            )""")
+            db.execute("""CREATE TABLE fences (
+                attempt_key TEXT PRIMARY KEY, source_receipt TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL
+            )""")
+            db.execute("PRAGMA user_version=1")
+        schema_check(db)
+        limit = MAX_DB_BYTES // db.execute("PRAGMA page_size").fetchone()[0]
+        db.execute(f"PRAGMA max_page_count={limit}")
+        db.commit()
+    except Exception:
+        db.close()
+        raise
+    return db
+
+
+def decode(raw):
+    if raw is None:
+        return None
+    require(isinstance(raw, str) and len(raw.encode("utf-8")) <= progress.MAX_BYTES)
+    value = progress.validate(json.loads(raw))
+    require(core.encode(value) == raw)
+    return value
+
+
+def row_for(db, scope, attempt):
+    row = db.execute("SELECT attempt_key,latest,prior,accepted,last_accepted_at FROM scopes WHERE scope=?",
+                     (scope,)).fetchone()
+    if row is None:
+        return None
+    require(row[0] == attempt)
+    latest, prior, accepted = (decode(raw) for raw in row[1:4])
+    for item in (latest, prior, accepted):
+        if item is not None:
+            require(key(item, progress.IDENTITY) == scope)
+    require(latest is not None)
+    if prior is not None:
+        require(progress.compare(prior, latest) == "comparable")
+    if accepted is not None:
+        require(progress.compare(accepted, latest) in ("comparable", "replay"))
+        require(type(row[4]) in (int, float) and math.isfinite(row[4]))
+    elif row[4] is not None:
+        require(type(row[4]) in (int, float) and math.isfinite(row[4]))
+    return latest, prior, accepted, row[4]
+
+
+def fenced(db, attempt):
+    return db.execute("SELECT 1 FROM fences WHERE attempt_key=?", (attempt,)).fetchone() is not None
+
+
+def outcome(state, preview):
+    return {"state": state, "preview": preview, "delivery_eligible": False}
+
+
+def suppressed(preview, reason):
+    return {**preview, "decision": reason, "milestones_crossed": [],
+            "recent_rate_per_second": None, "rate_window_seconds": None,
+            "estimated_remaining_seconds": None, "rate_basis": "unavailable"}
+
+
+def evaluate(observation, prior, accepted, last_at, current, delivery_policy, minutes, milestone_percent):
+    result = progress.evaluate(observation, prior, accepted, last_at if accepted is not None else None,
+                               current, delivery_policy, minutes, milestone_percent)
+    # A denominator rebase invalidates the old accepted counter but not the
+    # cooldown. Never resurrect an old accepted baseline by returning to its total.
+    if accepted is None and last_at is not None:
+        require(last_at <= current + 5)
+        if result["decision"] == "routine_eligible":
+            result["decision"] = policy.decision(True, False, current, last_at, delivery_policy, minutes)
+    return result
+
+
+def record(path, observation, current, delivery_policy="normal", minutes=policy.DEFAULT_MINUTES,
+           milestone_percent=0):
+    """Atomically retain the latest/adjacent samples and preview against acceptance.
+
+    A replay uses the prior persisted sample, not the replay as a new sample.
+    Different scopes are independent; a terminal fence suppresses all phases of
+    that exact attempt. No implied phase transition/retirement or provider call.
+    """
+    initial = progress.evaluate(observation, None, None, None, current, delivery_policy, minutes,
+                                milestone_percent)
+    if initial["decision"] == "stale_observation":
+        return outcome("stale", initial)
+    scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if fenced(db, attempt):
+            return outcome("terminal_fenced", suppressed(initial, "terminal_fenced"))
+        row = row_for(db, scope, attempt)
+        if row is None:
+            require(db.execute("SELECT count(*) FROM scopes").fetchone()[0] < MAX_SCOPES)
+            db.execute("INSERT INTO scopes VALUES (?,?,?,NULL,NULL,NULL)",
+                       (scope, attempt, core.encode(observation)))
+            db.commit()
+            return outcome("recorded", initial)
+        latest, prior, accepted, last_at = row
+        comparison = progress.compare(latest, observation)
+        if comparison in ("conflict", "out_of_order", "counter_regressed"):
+            return outcome("hold", suppressed(initial, "hold_inconsistent_observation"))
+        if comparison == "replay":
+            result = evaluate(latest, prior, accepted, last_at, current,
+                              delivery_policy, minutes, milestone_percent)
+            return outcome("replayed", result)
+        if comparison == "denominator_changed":
+            prior, accepted = None, None
+        else:
+            require(comparison == "comparable")
+            prior = latest
+        result = evaluate(observation, prior, accepted, last_at, current,
+                          delivery_policy, minutes, milestone_percent)
+        if result["decision"] == "hold_inconsistent_observation":
+            return outcome("hold", result)
+        db.execute("UPDATE scopes SET latest=?,prior=?,accepted=? WHERE scope=?",
+                   (core.encode(observation), None if prior is None else core.encode(prior),
+                    None if accepted is None else core.encode(accepted), scope))
+        db.commit()
+        return outcome("rebased" if comparison == "denominator_changed" else "recorded", result)
+
+
+def record_acceptance(path, observation, accepted_at, current):
+    """Record an exact latest-sample acceptance; never sends or infers acceptance.
+
+    A caller must serialize actual provider delivery and this acknowledgement.
+    Superseded content or an existing terminal fence is a hold, not a retry.
+    """
+    progress.validate(observation)
+    require(type(accepted_at) in (int, float) and math.isfinite(accepted_at)
+            and type(current) in (int, float) and math.isfinite(current)
+            and core.event_time(observation["emitted_at"]) - 5 <= accepted_at <= current + 5)
+    require(path.exists())
+    scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(not fenced(db, attempt))
+        row = row_for(db, scope, attempt)
+        require(row is not None and row[0] == observation)
+        _, _, accepted, last_at = row
+        if accepted == observation:
+            return False
+        require(last_at is None or accepted_at >= last_at)
+        db.execute("UPDATE scopes SET accepted=?,last_accepted_at=? WHERE scope=?",
+                   (core.encode(observation), accepted_at, scope))
+        db.commit()
+        return True
+
+
+def fence_attempt(path, receipt, current):
+    """Retain an explicit terminal receipt identity for one operation attempt.
+
+    This is suppression only, not terminal evidence verification or delivery.
+    A later distinct attempt is not fenced. No progress count creates a fence.
+    """
+    require(isinstance(receipt, dict) and set(receipt) == {*ATTEMPT_KEYS, "receipt_id", "outcome", "occurred_at"})
+    core.string(receipt["source"], 128, r"[a-z][a-z0-9_.-]{0,127}")
+    for field in ("operation_id", "correlation_id"):
+        core.string(receipt[field], 256)
+    require(progress.integer(receipt["attempt"], 1))
+    core.string(receipt["receipt_id"], 256, r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
+    require(receipt["outcome"] in ("completed", "failed"))
+    require(type(current) in (int, float) and math.isfinite(current)
+            and core.event_time(receipt["occurred_at"]) <= current + 5)
+    attempt = key(receipt, ATTEMPT_KEYS)
+    raw = core.encode(receipt)
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT receipt FROM fences WHERE attempt_key=?", (attempt,)).fetchone()
+        if row is not None:
+            require(row[0] == raw)
+            return False
+        require(db.execute("SELECT count(*) FROM fences").fetchone()[0] < MAX_FENCES)
+        source_receipt = key(receipt, ("source", "receipt_id"))
+        require(not db.execute("SELECT 1 FROM fences WHERE source_receipt=?", (source_receipt,)).fetchone())
+        db.execute("INSERT INTO fences VALUES (?,?,?)", (attempt, source_receipt, raw))
+        db.commit()
+        return True
+
+
+def inspect(path):
+    """Bounded redacted state counts only; never initialize or expose evidence."""
+    result = {"state": "not_initialized", "scope_capacity": MAX_SCOPES, "fence_capacity": MAX_FENCES,
+              "scopes": 0, "fenced_scopes": 0, "terminal_fences": 0, "delivery_eligible": False}
+    if not path.exists() and not path.is_symlink():
+        return result
+    try:
+        private_file(path)
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            db.execute("BEGIN")
+            schema_check(db)
+            scopes = db.execute("SELECT count(*) FROM scopes").fetchone()[0]
+            fences = db.execute("SELECT count(*) FROM fences").fetchone()[0]
+            blocked = db.execute("SELECT count(*) FROM scopes JOIN fences USING(attempt_key)").fetchone()[0]
+            require(0 <= blocked <= scopes <= MAX_SCOPES and 0 <= fences <= MAX_FENCES)
+            return {**result, "state": "review" if scopes == MAX_SCOPES or fences == MAX_FENCES else "ready",
+                    "scopes": scopes, "fenced_scopes": blocked, "terminal_fences": fences}
+    except (ValueError, OSError, sqlite3.Error):
+        return {**result, "state": "hold"}
