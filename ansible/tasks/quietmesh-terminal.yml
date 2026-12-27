@@ -11,6 +11,7 @@
   loop:
     - {path: /var/lib/quietmesh-terminal, owner: root, group: root, mode: '0755'}
     - {path: /var/lib/quietmesh-terminal/journal, owner: runner, group: runner, mode: '0700'}
+    - {path: /var/lib/quietmesh-terminal/backups, owner: runner, group: runner, mode: '0700'}
     - {path: /var/lib/quietmesh-terminal/public, owner: runner, group: quietmesh-mcp, mode: '2750'}
     - {path: /usr/local/lib/quietmesh-terminal, owner: root, group: root, mode: '0755'}
     - {path: /usr/local/lib/quietmesh-terminal/gateway, owner: root, group: root, mode: '0755'}
@@ -77,6 +78,32 @@
     path: /usr/local/lib/quietmesh-terminal/gateway/historical_terminal.py
     state: absent
   when: not quietmesh_historical_module.stat.exists
+
+- name: Inspect sealed P1 terminal modules
+  ansible.builtin.stat:
+    path: "{{ quietmesh_release_path }}/ops/{{ item }}"
+  loop:
+    - capture_reconcile.py
+    - journal_checkpoint.py
+  register: quietmesh_p1_terminal_modules
+
+- name: Install P1 terminal modules when supplied by sealed release
+  ansible.builtin.copy:
+    remote_src: true
+    src: "{{ item.stat.path }}"
+    dest: "/usr/local/lib/quietmesh-terminal/ops/{{ item.item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: "{{ quietmesh_p1_terminal_modules.results }}"
+  when: item.stat.exists
+
+- name: Remove stale P1 terminal modules on rollback
+  ansible.builtin.file:
+    path: "/usr/local/lib/quietmesh-terminal/ops/{{ item.item }}"
+    state: absent
+  loop: "{{ quietmesh_p1_terminal_modules.results }}"
+  when: not item.stat.exists
 
 - name: Install fixed local receipt launcher
   ansible.builtin.copy:
