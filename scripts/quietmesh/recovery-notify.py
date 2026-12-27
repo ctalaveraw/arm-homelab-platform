@@ -1124,31 +1124,70 @@ def _delivery_cycle(provider: DeliveryProvider, legacy_status_send, profile, pol
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
     with sender_lock(state_path):
-        cycle_started = monotonic_clock() if progress_dispatch is not None else None
-        terminal_result = ingest() if ingest is not None else None
-        result = core.dispatch_burst(events_path, provider.send, wall_clock, monotonic_clock)
-        if result["accepted"]:
-            print("Explicit notifications: provider accepted", result["accepted"], "stop:", result["stop"])
-            return "explicit_accepted"
-        changed = reconcile(state_path, sample_path, wall_clock(), provider.send, profile, policy, minutes,
-                            legacy_send=legacy_status_send, milestone_percent=milestone_percent)
-        print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
-        if progress_path is None and progress_dispatch is None:
-            return None
-        if changed:
-            return "sampled_accepted"
-        if result["stop"] != "empty" or core.inspect(events_path)["pending"]:
-            return "explicit_pending"
+        return _delivery_cycle_locked(provider, legacy_status_send, profile, policy, minutes,
+                                      milestone_percent, state_path, sample_path, events_path,
+                                      wall_clock, monotonic_clock, progress_path=progress_path,
+                                      ingest=ingest, progress_dispatch=progress_dispatch)
+
+
+def _delivery_cycle_locked(provider, legacy_status_send, profile, policy, minutes, milestone_percent,
+                           state_path, sample_path, events_path, wall_clock, monotonic_clock,
+                           *, progress_path=None, ingest=None, progress_dispatch=None):
+    """Caller owns the exact sender lock through admission, I/O and settlement."""
+    cycle_started = monotonic_clock() if progress_dispatch is not None else None
+    terminal_result = ingest() if ingest is not None else None
+    result = core.dispatch_burst(events_path, provider.send, wall_clock, monotonic_clock)
+    if result["accepted"]:
+        print("Explicit notifications: provider accepted", result["accepted"], "stop:", result["stop"])
+        return "explicit_accepted"
+    changed = reconcile(state_path, sample_path, wall_clock(), provider.send, profile, policy, minutes,
+                        legacy_send=legacy_status_send, milestone_percent=milestone_percent)
+    print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
+    if progress_path is None and progress_dispatch is None:
+        return None
+    if changed:
+        return "sampled_accepted"
+    if result["stop"] != "empty" or core.inspect(events_path)["pending"]:
+        return "explicit_pending"
+    try:
+        state = read_json(state_path)
+    except FileNotFoundError:
+        return "sampled_uninitialized"
+    if state["pending"] is not None:
+        return "sampled_pending"
+    if progress_dispatch is not None:
+        return progress_dispatch(terminal_result, cycle_started)
+    return progress_state.dispatch_one(progress_path, provider.send, wall_clock, monotonic_clock,
+                                       policy, minutes, milestone_percent, profile)
+
+
+def routed_delivery_cycle(expected_authority, resolve_credential, profile, policy, minutes, milestone_percent,
+                          state_path, sample_path, events_path, wall_clock, monotonic_clock,
+                          *, ingest=None, trusted_progress_dispatch=None):
+    """Dormant host integration seam; no CLI, default sender or unit invokes it.
+
+    The host must provide authenticated admission and progress rechecks. Pass
+    the same bounded route to all delivery paths; no legacy payload fallback.
+    """
+    from notification_route_authority import locked_authority
+
+    cadence.interval_seconds(minutes)
+    cadence.validate_milestone(milestone_percent)
+    with locked_authority(state_path, sender_lock) as authority:
+        provider = authority.bind(expected_authority, resolve_credential)
         try:
-            state = read_json(state_path)
+            pending = read_json(state_path)["pending"]
         except FileNotFoundError:
-            return "sampled_uninitialized"
-        if state["pending"] is not None:
-            return "sampled_pending"
-        if progress_dispatch is not None:
-            return progress_dispatch(terminal_result, cycle_started)
-        return progress_state.dispatch_one(progress_path, provider.send, wall_clock, monotonic_clock,
-                                           policy, minutes, milestone_percent, profile)
+            pending = None
+        if pending is not None and pending_format(pending) != "neutral":
+            raise ValueError("legacy status requires existing provider; routed sender held")
+        callback = None
+        if trusted_progress_dispatch is not None:
+            def callback(result, started):
+                return trusted_progress_dispatch(result, started, provider.send)
+        return _delivery_cycle_locked(provider, None, profile, policy, minutes,
+                                      milestone_percent, state_path, sample_path, events_path,
+                                      wall_clock, monotonic_clock, ingest=ingest, progress_dispatch=callback)
 
 
 def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile="concise",
