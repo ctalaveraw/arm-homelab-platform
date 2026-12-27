@@ -163,6 +163,29 @@ def paired_fences(events, fences):
     return sorted(fences, key=lambda item: (item["source"], item["receipt_id"]))
 
 
+def event_fence(event):
+    """Reconstruct the exact paired fence from a persisted terminal event."""
+    marker = event.get("extensions", {}).get("quietmesh.terminal_fence")
+    if marker is None:
+        return None
+    if not isinstance(marker, dict) or set(marker) != {"attempt"} or event["kind"] != "terminal":
+        raise SourceHold("invalid paired terminal event marker")
+    receipt = event["extensions"]["quietmesh.receipt"]
+    fence = {name: event[name] for name in ("source", "operation_id", "correlation_id", "occurred_at")}
+    fence.update(attempt=marker["attempt"], receipt_id=receipt["receipt_id"], outcome=event["state"])
+    return progress_state.validate_fence(fence)
+
+
+def mark_paired_events(events, fences):
+    by_receipt = {(item["source"], item["receipt_id"]): item for item in fences}
+    for event in events:
+        if event["kind"] == "terminal":
+            identity_key = (event["source"], event["extensions"]["quietmesh.receipt"]["receipt_id"])
+            event["extensions"]["quietmesh.terminal_fence"] = {"attempt": by_receipt[identity_key]["attempt"]}
+            if event_fence(event) != by_receipt[identity_key]:
+                raise SourceHold("paired event marker mismatch")
+
+
 def attach_progress(db, path, progress_path):
     """Only adjacent private rollback-journal databases, never WAL or memory."""
     if (path.resolve() != path or progress_path.resolve() != progress_path
@@ -194,7 +217,7 @@ def admit_page(path, page, current, profile="concise"):
     return _admit_page(path, page, current, profile)
 
 
-def admit_page_with_fences(path, progress_path, page, fences, current, profile="concise"):
+def admit_page_with_fences(path, progress_path, page, fences, current, profile="concise", *, prefix_binding=None):
     """Dormant trusted-adapter boundary; caller must hold the common sender lock.
 
     One attached SQLite rollback-journal transaction commits event admission,
@@ -209,10 +232,22 @@ def admit_page_with_fences(path, progress_path, page, fences, current, profile="
     if not path.exists() or path.resolve() != path:
         raise SourceHold("source ledger unavailable or noncanonical")
     progress_state.private_file(path)
-    return _admit_page(path, page, current, profile, progress_path=progress_path, fences=fences)
+    return _admit_page(path, page, current, profile, progress_path=progress_path, fences=fences,
+                       prefix_binding=prefix_binding)
 
 
-def _admit_page(path, page, current, profile, *, progress_path=None, fences=None):
+def fenced_digest(digest, fences, prior_prefix=None, next_prefix=None):
+    base = hashlib.sha256(b"quietmesh.notification.fenced-page.v1\0"
+                          + core.encode([digest, fences]).encode("utf-8")).hexdigest()
+    if prior_prefix is None and next_prefix is None:
+        return base
+    for value in (prior_prefix, next_prefix):
+        core.string(value, 64, r"[0-9a-f]{64}")
+    return hashlib.sha256(b"quietmesh.notification.prefix-page.v1\0"
+                          + core.encode([base, prior_prefix, next_prefix]).encode("utf-8")).hexdigest()
+
+
+def _admit_page(path, page, current, profile, *, progress_path=None, fences=None, prefix_binding=None):
     if profile not in core.PROFILES or not math.isfinite(current):
         raise ValueError("invalid source admission configuration")
     projected, excluded, end, digest = validate_page(page)
@@ -231,8 +266,15 @@ def _admit_page(path, page, current, profile, *, progress_path=None, fences=None
                                            current, cutoff)
         if fences is not None:
             fences = paired_fences(events, fences)
-            digest = hashlib.sha256(b"quietmesh.notification.fenced-page.v1\0"
-                                    + core.encode([digest, fences]).encode("utf-8")).hexdigest()
+            mark_paired_events(events, fences)
+            if prefix_binding is None:
+                digest = fenced_digest(digest, fences)
+            else:
+                if set(prefix_binding) != {"prior_prefix", "next_prefix", "expected_previous"}:
+                    raise SourceHold("invalid prefix binding")
+                digest = fenced_digest(digest, fences, prefix_binding["prior_prefix"], prefix_binding["next_prefix"])
+                if page["after_cursor"] == position and last_digest != prefix_binding["expected_previous"]:
+                    raise SourceHold("source previous prefix binding changed")
         after = page["after_cursor"]
         if after != position:
             if after == last_after and end == position and digest == last_digest:

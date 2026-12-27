@@ -27,6 +27,7 @@ import notification_progress as progress
 import notification_progress_state as progress_state
 import notification_receipts as receipts
 import notification_source as sources
+import notification_trusted_source as trusted_source
 from notification_provider import DeliveryProvider, Presentation, validate_presentation
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
@@ -38,6 +39,9 @@ EVENTS = BASE / "sender/events-v2.sqlite3"
 ARCHIVES = BASE / "sender/archives"
 PROGRESS_STATE = BASE / "sender/progress-v1.sqlite3"
 PROGRESS_ARCHIVES = BASE / "sender/progress-archives"
+PAIR_ARCHIVES = BASE / "sender/pair-archives"
+ELIGIBLE_ROOT = Path("/var/lib/quietmesh-notification-source")
+ELIGIBLE_SOURCE = "quietmesh.recovery-terminal"
 PHASES = (
     "census_required", "historical_byte_match", "archive_qualification_required",
     "capture_admission_required", "admission_observed_recheck_required",
@@ -367,6 +371,8 @@ def safe_failure(exc):
         return "operation timed out"
     if isinstance(exc, OSError):
         return f"I/O failure (errno={exc.errno})" if type(exc.errno) is int else "I/O failure"
+    if isinstance(exc, trusted_source.TrustHold):
+        return "eligible producer unavailable, stale or inconsistent; no activation"
     if isinstance(exc, journal_audit.AuditHold):
         return "terminal journal unavailable, inconsistent or not in the read-only contract"
     if isinstance(exc, core.EventConflict):
@@ -1172,6 +1178,62 @@ def admit_terminal_page(state_path, events_path, progress_path, page, fences, cu
         return sources.admit_page_with_fences(events_path, progress_path, page, fences, current, profile)
 
 
+def trusted_source_review():
+    """Read-only candidate from a separate local producer, never audit v1."""
+    import grp
+    import pwd
+
+    if not ELIGIBLE_ROOT.exists() and not ELIGIBLE_ROOT.is_symlink():
+        return {"state": "not_provisioned", "activation_authorized": False,
+                "production_cursor_advanced": False, "events_enqueued": 0}
+    current = now()
+    value = trusted_source.read_snapshot(ELIGIBLE_ROOT, pwd.getpwnam("runner").pw_uid,
+                                         grp.getgrnam("quietmesh-notify").gr_gid, ELIGIBLE_SOURCE, current)
+    return {"state": "eligible_contract_review", "candidate": trusted_source.candidate(value, current),
+            "activation_authorized": False, "production_cursor_advanced": False, "events_enqueued": 0}
+
+
+def paired_integration_self_test():
+    """Isolated eligible publisher, future-only cutoff, paired archive and replay."""
+    current = 1798271000
+    stamp = dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat()
+    with tempfile.TemporaryDirectory(prefix="quietmesh-pair-") as directory:
+        root = Path(directory)
+        events, progress_path, state = (root / name for name in ("events", "progress", "state"))
+        source = "fixture.source"
+        snapshot = {"schema": trusted_source.SCHEMA, "source": source, "stream": "a" * 32,
+                    "published_at": stamp, "rows": []}
+        approval = {**trusted_source.candidate(snapshot, current), "activation_authorized": True}
+        sources.activate(events, source, snapshot["stream"], 0, approval["cutoff"], current)
+        events.chmod(0o600)
+        receipt = receipt_test_batch(current)["receipts"][0]
+        receipt["source"] = source
+        fence = {name: receipt[name] for name in
+                 ("source", "receipt_id", "operation_id", "correlation_id", "occurred_at")}
+        fence.update(attempt=1, outcome="completed")
+        snapshot["rows"].append({"row": {"cursor": 1, "origin": "native", "delivery_eligible": True,
+                                         "receipt": receipt}, "fence": fence})
+        with sender_lock(state):
+            report = trusted_source.admit_verified_snapshot(events, progress_path, snapshot, approval, current)
+            saved = archive.export_pair(events, progress_path, root / "archives")
+        checked = archive.verify_pair(root / "archives" / saved["archive"], rehearse=True)
+        if (report["created"] != 1 or report["cursor"] != 1 or checked["paired_terminal_events"] != 1
+                or not checked["restore_rehearsed"] or checked["production_restore"]):
+            raise ValueError("paired integration fixture failed")
+        with sender_lock(state):
+            if trusted_source.admit_verified_snapshot(events, progress_path, snapshot, approval, current)["created"]:
+                raise ValueError("trusted source replay fixture failed")
+        snapshot["rows"][0]["row"]["receipt"]["summary"] = "Changed fixture"
+        try:
+            with sender_lock(state):
+                trusted_source.admit_verified_snapshot(events, progress_path, snapshot, approval, current)
+        except trusted_source.TrustHold:
+            pass
+        else:
+            raise ValueError("trusted source drift fixture failed")
+    print("PASS isolated trusted source cutoff, prefix binding, paired terminal admission and paired restore; no production activation or delivery")
+
+
 def provider_self_test():
     """Offline alternate provider and Gotify serialization; no network or credentials."""
     class MemoryProvider:
@@ -1574,6 +1636,24 @@ if __name__ == "__main__":
             print(json.dumps(asyncio.run(query_terminal_journal()), indent=2))
         elif sys.argv[1:] == ["archive-self-test"]:
             archive_self_test()
+        elif sys.argv[1:] == ["paired-integration-self-test"]:
+            paired_integration_self_test()
+        elif sys.argv[1:] == ["trusted-source-review"]:
+            print(json.dumps(trusted_source_review(), indent=2))
+        elif sys.argv[1:] == ["pair-archive-export"]:
+            require_state_mount()
+            os.umask(0o077)
+            with sender_lock(STATE):
+                saved = archive.export_pair(EVENTS, PROGRESS_STATE, PAIR_ARCHIVES)
+            print(json.dumps({**saved, "verification": archive.verify_pair(
+                PAIR_ARCHIVES / saved["archive"], rehearse=True)}, indent=2))
+        elif len(sys.argv) == 3 and sys.argv[1] == "pair-archive-verify":
+            require_state_mount()
+            name = sys.argv[2]
+            if not re.fullmatch(r"pair-[a-z0-9_]{8}", name):
+                raise ValueError("invalid paired archive name")
+            archive.private_path(PAIR_ARCHIVES, directory=True)
+            print(json.dumps(archive.verify_pair(PAIR_ARCHIVES / name, rehearse=True), indent=2))
         elif sys.argv[1:] == ["archive-export"]:
             require_state_mount()
             os.umask(0o077)
@@ -1656,7 +1736,8 @@ if __name__ == "__main__":
                               "profile": profile, "archive_inventory": archive.inspect(ARCHIVES),
                               "progress_state_inventory": progress_inventory,
                               "progress_dispatch_readiness": progress_state.dispatch_readiness(progress_inventory),
-                              "progress_archive_inventory": archive.inspect(PROGRESS_ARCHIVES, "progress")}, indent=2))
+                              "progress_archive_inventory": archive.inspect(PROGRESS_ARCHIVES, "progress"),
+                              "pair_archive_inventory": archive.inspect(PAIR_ARCHIVES, "pair")}, indent=2))
         elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
             minutes = int(sys.argv[3]) if len(sys.argv) >= 4 else cadence.DEFAULT_MINUTES
@@ -1682,6 +1763,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary", "paired-integration-self-test", "trusted-source-review", "pair-archive-export", "pair-archive-verify") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
