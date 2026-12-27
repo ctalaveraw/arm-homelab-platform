@@ -76,7 +76,7 @@ class RoutingTests(unittest.TestCase):
             value = config(kind)
             sha = routing.route_identity(value)["configuration_sha256"]
             resolver = Mock(return_value="fixture-token")
-            route = routing.BoundRoute(value, sha, lambda: sha, resolver)
+            route = routing.BoundRoute(value, sha, Mock(return_value=sha), resolver)
             with patch.object(gotify, "BoundedGotifyProvider") as g, \
                     patch.object(adapters, "HTTPSProvider") as h, patch.object(adapters, "LocalLogProvider") as l:
                 active = g if kind == "gotify" else l if kind == "local_log" else h
@@ -181,9 +181,9 @@ class RoutingTests(unittest.TestCase):
             route = routing.BoundRoute(old, old_sha, guard, Mock(return_value="fixture-token"))
             event = portable.fixture()
             notify.core.enqueue(ledger, event, NOW, "json")
-            with patch.object(gotify, "_run_worker", side_effect=gotify.ProviderOutcomeUnknown("fixture")):
-                with self.assertRaises(gotify.ProviderOutcomeUnknown):
-                    notify.core.dispatch_one(ledger, NOW, route.send)
+            with patch.object(gotify, "_run_worker", side_effect=gotify.ProviderOutcomeUnknown("fixture")), \
+                    self.assertRaises(gotify.ProviderOutcomeUnknown):
+                notify.core.dispatch_one(ledger, NOW, route.send)
             status = snapshot()
             status["explicit_events"] = notify.core.inspect(ledger)
             self.assertEqual(routing.transition_plan(old, new, status, 1000, 1000)["state"], "hold")
@@ -258,7 +258,8 @@ class BundleTests(unittest.TestCase):
                                   capture_output=True, check=True)
         self.assertEqual(json.loads(verified.stdout)["state"], "offline_plan_verified")
         data["target"]["credential"]["revision"] = "private-other"
-        held = subprocess.run(cli + ["verify-transition"], input=json.dumps(data), text=True, capture_output=True)
+        held = subprocess.run(cli + ["verify-transition"], input=json.dumps(data), text=True,
+                              capture_output=True, check=False)
         self.assertEqual(held.returncode, 1)
         self.assertNotIn("private-other", held.stderr)
 
