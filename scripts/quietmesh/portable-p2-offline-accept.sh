@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Workstation-only review of an explicitly selected trusted MCP commit.
+set -euo pipefail
+if [[ $# != 2 || ! $2 =~ ^[a-f0-9]{40}$ || $(id -u) == 0 ]]; then
+    echo 'Usage (nonroot): portable-p2-offline-accept.sh MCP_CHECKOUT REVIEWED_COMMIT' >&2
+    exit 2
+fi
+repo=$(realpath -- "$1")
+sha=$2
+[[ $(git -C "$repo" rev-parse --verify "$sha^{commit}") == "$sha" ]]
+# No fetch, checkout movement, SSH, service action or persistent artifact.
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+git -C "$repo" archive "$sha" | tar -xf - -C "$tmp"
+cd "$tmp"
+printf '=== OFFLINE SOURCE ACCEPTANCE %s ===\n' "$sha"
+python3 -B -m unittest discover -s tests -p test_portable_p2.py -v
+python3 -B -m gateway.portable_benchmark --attempts 3
+python3 -B -m gateway.portable_bundle build "$tmp/review.pyz"
+python3 -B -m gateway.portable_bundle verify "$tmp/review.pyz"
+python3 -B "$tmp/review.pyz" legacy inventory --service openwrt_readonly
+echo 'PASS offline P2; no live rollout or authorization changes'
