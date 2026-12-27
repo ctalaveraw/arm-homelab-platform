@@ -104,12 +104,32 @@
         - {path: "{{ notify_root }}/sender", owner: quietmesh-notify, group: quietmesh-notify, mode: '0700'}
         - {path: "{{ notify_root }}/credentials", owner: root, group: root, mode: '0700'}
 
-    - name: Verify notification state writable under service identities
+    - name: Verify sampler state access with exact service groups
       ansible.builtin.command:
         argv:
           - /usr/sbin/runuser
           - -u
-          - "{{ item.user }}"
+          - quietmesh-mcp
+          - -g
+          - quietmesh-mcp
+          - -G
+          - quietmesh-notify
+          - --
+          - /usr/bin/test
+          - "{{ item.flag }}"
+          - "{{ item.path }}"
+      loop:
+        - {flag: '-x', path: "{{ notify_root }}"}
+        - {flag: '-x', path: "{{ notify_root }}/feed"}
+        - {flag: '-w', path: "{{ notify_root }}/feed"}
+      changed_when: false
+
+    - name: Verify sender state access with its service group
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/runuser
+          - -u
+          - quietmesh-notify
           - -g
           - quietmesh-notify
           - --
@@ -117,10 +137,9 @@
           - "{{ item.flag }}"
           - "{{ item.path }}"
       loop:
-        - {user: quietmesh-mcp, flag: '-w', path: "{{ notify_root }}/feed"}
-        - {user: quietmesh-mcp, flag: '-x', path: "{{ notify_root }}/feed"}
-        - {user: quietmesh-notify, flag: '-w', path: "{{ notify_root }}/sender"}
-        - {user: quietmesh-notify, flag: '-x', path: "{{ notify_root }}/sender"}
+        - {flag: '-x', path: "{{ notify_root }}"}
+        - {flag: '-w', path: "{{ notify_root }}/sender"}
+        - {flag: '-x', path: "{{ notify_root }}/sender"}
       changed_when: false
 
     - name: Ensure local libexec directory exists
