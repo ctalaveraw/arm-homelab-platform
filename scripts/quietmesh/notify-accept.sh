@@ -3,8 +3,8 @@
 set -euo pipefail
 
 mode=${1:---read-only}
-if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health ) ]]; then
-    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health]" >&2
+if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health && "$mode" != --test-provider ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health|--test-provider]" >&2
     exit 2
 fi
 expected=home-phy-srv-deb-gitops-controller-01
@@ -22,7 +22,7 @@ if [[ "$label" != storage_sdcard ]]; then
 fi
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 program=/usr/local/libexec/quietmesh-recovery-notify.py
-for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notification_receipts.py:/usr/local/libexec/notification_receipts.py" "notification_source.py:/usr/local/libexec/notification_source.py" "notification_policy.py:/usr/local/libexec/notification_policy.py" "notification_journal_audit.py:/usr/local/libexec/notification_journal_audit.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
+for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notification_provider.py:/usr/local/libexec/notification_provider.py" "notification_gotify.py:/usr/local/libexec/notification_gotify.py" "notification_receipts.py:/usr/local/libexec/notification_receipts.py" "notification_source.py:/usr/local/libexec/notification_source.py" "notification_policy.py:/usr/local/libexec/notification_policy.py" "notification_journal_audit.py:/usr/local/libexec/notification_journal_audit.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
     src=${pair%%:*}
     dest=${pair#*:}
     if ! cmp -s -- "$source_dir/$src" "$dest"; then
@@ -52,6 +52,8 @@ echo "=== Notification state before test (normal policy) ==="
 notify diagnose normal
 if [[ "$mode" == --test-source ]]; then
     notify source-self-test
+elif [[ "$mode" == --test-provider ]]; then
+    notify provider-self-test
 elif [[ "$mode" == --test-health ]]; then
     notify delivery-health-self-test
 elif [[ "$mode" == --test-policy ]]; then
@@ -100,6 +102,8 @@ for unit in quietmesh-notify-sample.service quietmesh-notify-send.service; do
 done
 if [[ "$mode" == --test-source ]]; then
     echo "PASS controller inspection and isolated source cursor test; no delivery attempted."
+elif [[ "$mode" == --test-provider ]]; then
+    echo "PASS controller inspection and isolated provider adapter test; no delivery attempted."
 elif [[ "$mode" == --test-health ]]; then
     echo "PASS controller inspection and isolated delivery health test; no delivery attempted."
 elif [[ "$mode" == --test-policy ]]; then

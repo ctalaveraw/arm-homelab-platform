@@ -312,11 +312,44 @@ verification is an additional assertion, not automatic.
 
 The core uses only Python's standard library and SQLite. No MCP, Gotify,
 recovery workflow, OS scheduler, LLM or architecture is required by the
-core. The existing controller sender is the first adapter; only it maps
-the neutral title/body/severity to Gotify. The recovery observer still
+core. The controller constructs the isolated Gotify provider adapter; only
+that adapter maps the neutral title/body/severity to Gotify. The recovery observer still
 publishes v1 sampled status. The new core's five independent profiles are
 concise, detailed, verbose, JSON and debug. The legacy v1 detailed profile
 is currently the same as concise; debug is the same as verbose.
+
+### Provider boundary (first adapter)
+
+`notification_provider.py` defines a small structural interface:
+`send(presentation)` receives title, body and semantic severity; it returns
+normally only on provider acceptance and raises on failure or ambiguity.
+The scheduler owns retry budgets, persisted state and priority order. A
+provider must not implement hidden retry loops or equate acceptance with
+handset receipt. The contract does not require MCP, an LLM, HTTP, a particular
+scheduler or an operating system. The alternate in-memory fixture proves
+the explicit event cycle works without Gotify or credentials.
+
+`notification_gotify.py` implements that contract and owns the wire mapping,
+opaque token checks, endpoint and transport restrictions, numeric HTTP
+failure redaction and acceptance test. HTTPS, existing strictly host-local
+HTTP exception, disabled proxies/redirects, bounded I/O and HTTP 200
+acceptance semantics remain unchanged. Only the sender reads the existing
+systemd credentials. No provider configuration, new service or schema
+migration is introduced.
+
+The v1 sampled-status renderer now emits a neutral presentation before
+serializing to the existing Gotify-shaped pending state. The separate
+`send_legacy_sample` compatibility path deliberately preserves existing
+pending payloads byte-for-byte (including the historical priority 5)
+and permits rollback without discarding pending state. This increment
+does not make that legacy persistence format multi-provider; its migration
+is a later, separately reviewed step. New adapters can implement the
+neutral explicit-event interface without implementing the legacy path.
+
+Offline controller acceptance (no credentials, provider requests, production
+event admission or phone interaction):
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-provider
 
 ### Trust boundary and delivery guarantees
 
