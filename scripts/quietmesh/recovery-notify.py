@@ -31,7 +31,12 @@ import notification_progress_state as progress_state
 import notification_receipts as receipts
 import notification_source as sources
 import notification_trusted_source as trusted_source
-from notification_provider import DeliveryProvider, Presentation, validate_presentation
+from notification_provider import (
+    DeliveryProvider,
+    Presentation,
+    require_acceptance,
+    validate_presentation,
+)
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
@@ -704,7 +709,7 @@ def attempt_status(state_path, state, current, send, legacy_send=None):
             "title": "QuietMesh recovery", "message": pending["message"], "priority": 5}
     pending.update(cadence.record_attempt(pending, current))
     write_json(state_path, state, 0o600)
-    transport(presentation)
+    require_acceptance(transport(presentation))
     accepted = {"last": pending["value"], "pending": None, "last_sent_at": current}
     write_json(state_path, accepted, 0o600)
     return accepted
