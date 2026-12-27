@@ -119,6 +119,64 @@ class CheckpointReviewTests(unittest.TestCase):
         self.metadata["progress_mode"] = backup.runtime.PAUSED
         self.assertEqual(review.inspect(*self.bundle())["progress_mode"], backup.runtime.PAUSED)
 
+    def add_route(self):
+        from test_quietmesh_notification_routing import config
+
+        import notification_route_authority as authority
+
+        state = self.root / "state.json"
+        with authority.locked_authority(state, notify.sender_lock) as session:
+            session.initialize(config(), "a" * 64, lambda _: True)
+            state.write_text('{"last":null,"pending":null}')
+            state.chmod(0o600)
+        scratch = self.root / "route-scratch"
+        scratch.mkdir(mode=0o700)
+        with notify.sender_lock(state):
+            result = backup.capture_route(state, scratch, os.geteuid())
+        self.data.update({name: (scratch / name).read_bytes() for name in result["files"]})
+        self.metadata["route_authority"] = {key: value for key, value in result.items() if key != "files"}
+        return state
+
+    def test_route_checkpoint_v2_backward_comparison_and_rehearsal(self):
+        older = self.bundle()
+        self.add_route()
+        newer = self.bundle()
+        result = review.inspect(*newer, rehearse=True)
+        self.assertEqual(result["route_authority"]["generations"], 1)
+        self.assertFalse(result["external_route_pin_verified"])
+        self.assertTrue(result["restore_rehearsed_here"])
+        self.assertIsNone(review.compare_generations(*older, *newer)["route_authority_before"])
+        with self.assertRaises(ValueError):
+            review.compare_generations(*newer, *older)
+        self.metadata["route_authority"]["authority_sha256"] = "b" * 64
+        with self.assertRaises(ValueError):
+            review.inspect(*self.bundle())
+
+    def test_route_absent_preserves_v1_and_staging_holds(self):
+        state = self.root / "state.json"
+        scratch = self.root / "route-scratch"
+        scratch.mkdir(mode=0o700)
+        with notify.sender_lock(state):
+            self.assertIsNone(backup.capture_route(state, scratch, os.geteuid()))
+        (self.root / ".provider-authority-fixture").touch()
+        with notify.sender_lock(state), self.assertRaises(ValueError):
+            backup.capture_route(state, scratch, os.geteuid())
+        self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_route_capture_holds_incomplete_publication_and_legacy_pending(self):
+        state = self.add_route()
+        staging = state.parent / ".provider-authority-test"
+        staging.touch()
+        scratch = self.root / "hold-scratch"
+        scratch.mkdir(mode=0o700)
+        with notify.sender_lock(state), self.assertRaises(ValueError):
+            backup.capture_route(state, scratch, os.geteuid())
+        self.assertEqual(list(scratch.iterdir()), [])
+        staging.unlink()
+        state.write_text('{"last":null,"pending":{"value":{},"message":"old"}}')
+        with notify.sender_lock(state), self.assertRaises(ValueError):
+            backup.capture_route(state, scratch, os.geteuid())
+
     def test_wrong_manifest_and_tampered_pair_hold(self):
         path, sha = self.bundle()
         with self.assertRaises(ValueError):

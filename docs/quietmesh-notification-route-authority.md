@@ -97,3 +97,36 @@ runtime code must audit both repos, preserve existing entry points or use
 an explicitly versioned migration, test old and new paths and rollback,
 and preserve state, identity and lock contracts. Renaming documentation
 alone does not require a service change.
+
+## Independently pinned host control (offline library)
+
+`notification_route_control.py` adds a read-only host control boundary. A
+root-owned canonical location and non-group/world-writable ancestor chain
+are required; the control file is a single-link regular file with restricted
+mode. The host binds an exact independently reviewed authority head, bounded
+credential reference/revision/slot mapping and secret-byte digest. The
+optional grant binds the exact initialize/switch/rollback request and expires
+within five minutes. A grant is not a signature, and the host OS/root trust
+boundary remains required. No file writer, credential discovery or secret
+loading entry point is supplied; the real trusted slot reader must be
+provided by a later reviewed host integration. A credential revision mismatch,
+control change, expired grant or stale head holds without fallback. The
+credential digest and slot configuration are private, not evidence to publish
+or Git configuration.
+
+The dormant routed sender accepts the optional control guard and rechecks it
+before provider construction and again before dispatch. Initialize/transition
+does not silently update the independent root pin: review the published head
+and separately promote the root control record. Until both agree, the routed
+sender holds. This is intentionally not a cross-file atomic commit; a crash
+between publication and pin promotion requires explicit reconciliation.
+Existing Gotify service wiring and credentials are unchanged.
+
+The independent backup helper captures route authority plus any neutral
+sampled status state under the existing sender lock when authority exists.
+An incomplete authority publication or incompatible sampled pending state
+holds. The v2 checkpoint binds and rehearses these extra bytes in disposable
+scratch. The independent root pin, grants, credential digests/bytes and live
+producer freshness are not backed up or restored by this feature. Retain
+control and actual credentials through their separate private custody.
+No production route selection is enabled.

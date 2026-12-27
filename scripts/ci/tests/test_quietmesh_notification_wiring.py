@@ -49,7 +49,7 @@ class WiringTests(unittest.TestCase):
             self.assertIn(reference, acceptance)
         for helper in helpers:
             self.assertTrue((SCRIPTS / helper).is_file(), helper)
-        self.assertEqual(len(helpers), 4)
+        self.assertEqual(len(helpers), 7)
 
     def test_installed_module_import_closure_and_isolated_entrypoint(self):
         _, _, pairs, helpers = installation()

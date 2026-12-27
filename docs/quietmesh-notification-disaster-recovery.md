@@ -174,3 +174,24 @@ Do not use either checkpoint to overwrite live state or rearm a provider.
 Newly created recurring checkpoints also pass the full semantic check before
 atomic publication; a failure leaves no published candidate and no delivery
 is attempted by the verifier.
+
+### Optional route-authority checkpoint v2
+
+If a route authority is present, the independent backup includes its validated
+history and exact sampled-state bytes (or explicit absence), captured under
+the same sender lock as the paired ledger/progress export. V1 remains the
+output when no route authority exists; a staged/ambiguous publication holds.
+V2 rejects legacy pending payloads rather than blessing them for a routed
+sender. The offline reviewer validates route byte identity, generation
+history, exact extra file inventory and optional disposable copy/rehearsal.
+Generation comparison rejects a missing or divergent later authority prefix
+and disappearance of captured sampled state. This is continuity evidence,
+not authorization to restore or send an old pending message. It does not
+validate an independently pinned root control record, recreate credentials,
+assert current producer freshness or guarantee no acceptance after capture.
+
+Install the capture and review helpers together through the backup playbook.
+Older v1-only readers cannot review v2; keep a compatible reviewer with the
+archive, not production credentials. V1 remains readable by the new verifier.
+The active Gotify sender and timer templates are unchanged. No new backup
+target or route is automatically activated.

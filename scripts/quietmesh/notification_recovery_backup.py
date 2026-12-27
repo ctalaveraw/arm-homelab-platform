@@ -33,6 +33,11 @@ LIB = Path("/usr/local/lib/quietmesh-terminal")
 PROGRAM = Path("/usr/local/libexec/quietmesh-recovery-notify.py")
 MAX_FILE = 64 * 1024 * 1024
 MAX_BUNDLES = 32
+BACKUP_V1 = "quietmesh.notification.independent-backup.v1"
+BACKUP_V2 = "quietmesh.notification.independent-backup.v2"
+ROUTE_FILE = "route/authority.json"
+SAMPLED_FILE = "route/sampled-state.json"
+MAX_SAMPLED_BYTES = 16384
 RECORD = re.compile(r"[0-9]{12}-[a-f0-9]{64}\.json")
 
 
@@ -114,6 +119,59 @@ def read_private(path, uid, mode, maximum=MAX_FILE, gid=None):
         return raw
 
 
+def capture_route(state_path, scratch, uid):
+    """Called only inside the existing sender lock; never choose or restore a route."""
+    import notification_route_authority as authority
+
+    root = state_path.parent
+    private_dir(root, uid)
+    for index, entry in enumerate(root.iterdir()):
+        require(index < authority.MAX_DIRECTORY_ENTRIES
+                and not entry.name.startswith(".provider-authority-"))
+    path = root / authority.FILENAME
+    if not path.exists() and not path.is_symlink():
+        return None
+    raw = read_private(path, uid, 0o600, authority.MAX_BYTES)
+    value = validate_route_bytes(raw)
+    result = {"authority_sha256": value["authority_sha256"], "generations": len(value["records"]),
+              "sampled_state": "not_initialized", "files": {ROUTE_FILE: write_item(scratch, ROUTE_FILE, raw)}}
+    if state_path.exists() or state_path.is_symlink():
+        raw = read_private(state_path, uid, 0o600, MAX_SAMPLED_BYTES)
+        validate_sampled_bytes(raw)
+        result["files"][SAMPLED_FILE] = write_item(scratch, SAMPLED_FILE, raw)
+        result["sampled_state"] = "present"
+    return result
+
+
+def validate_route_bytes(raw):
+    import notification_route_authority as authority
+
+    value = authority.validate(json.loads(raw, object_pairs_hook=trusted.unique))
+    require(raw == authority.adapters.encode(value) + b"\n")
+    return value
+
+
+def validate_sampled_bytes(raw):
+    """Check structure, not freshness or eligibility; never replay sampled payloads."""
+    require(0 < len(raw) <= MAX_SAMPLED_BYTES)
+    value = json.loads(raw, object_pairs_hook=trusted.unique)
+    require(isinstance(value, dict) and {"last", "pending"} <= set(value)
+            and set(value) <= {"last", "pending", "last_sent_at", "exhausted"}
+            and (value["last"] is None or isinstance(value["last"], dict))
+            and (value["pending"] is None or isinstance(value["pending"], dict))
+            and ("last_sent_at" not in value or type(value["last_sent_at"]) is int)
+            and ("exhausted" not in value or isinstance(value["exhausted"], dict)))
+    if value["pending"] is not None:
+        from notification_provider import validate_presentation
+
+        pending = value["pending"]
+        require(isinstance(pending.get("value"), dict))
+        # A prospective routed sender must never replay legacy provider payloads.
+        require("presentation" in pending and "payload" not in pending and "message" not in pending)
+        validate_presentation(pending["presentation"])
+    return value
+
+
 def capture_pair(scratch):
     """Sender-only helper, root controller holds producer/approval locks."""
     module = notify_module()
@@ -128,6 +186,7 @@ def capture_pair(scratch):
         _, cursor, items = runtime.checked_items(APPROVAL, module.EVENTS, module.PROGRESS_STATE,
                                                   module.eligible_progress_pair, module.now(), name=name)
         result = archive.export_pair(module.EVENTS, module.PROGRESS_STATE, scratch)
+        result["route"] = capture_route(module.STATE, scratch, uid)
     result["verification"] = archive.verify_pair(scratch / result["archive"], rehearse=True)
     result.update(terminal_cursor=cursor, fresh_eligible_scopes=len(items))
     return result
@@ -146,7 +205,8 @@ def write_item(root, name, raw):
 
 
 def finalize(stage, destination, files, metadata, uid=0, *, prepublish=None):
-    manifest = {"schema": "quietmesh.notification.independent-backup.v1", "files": files, **metadata}
+    manifest = {"schema": BACKUP_V2 if "route_authority" in metadata else BACKUP_V1,
+                "files": files, **metadata}
     raw = (core.encode(manifest) + "\n").encode("utf-8")
     digest = hashlib.sha256(raw).hexdigest()
     final = destination / ("checkpoint-" + digest)
@@ -183,7 +243,7 @@ def verify_bundle(root, expected, uid=0):
     require(hashlib.sha256(raw).hexdigest() == expected)
     manifest = json.loads(raw, object_pairs_hook=trusted.unique)
     files = manifest["files"]
-    require(manifest["schema"] == "quietmesh.notification.independent-backup.v1"
+    require(manifest["schema"] in (BACKUP_V1, BACKUP_V2)
             and isinstance(files, dict) and 6 <= len(files) <= 525)
     expected_files = set(files) | {"manifest.json", "SHA256SUMS"}
     actual = {str(p.relative_to(root)) for p in root.rglob("*") if not p.is_dir() or p.is_symlink()}
@@ -279,6 +339,14 @@ def backup_locked(destination, sender, runner, reader_gid, mount, expected_uuid)
                 metadata = {"terminal_cursor": result["terminal_cursor"], "progress_mode": progress_name,
                             "journal_records": count, "pair_restore_rehearsed": True,
                             "production_restore": False}
+                route = result["route"]
+                if route is not None:
+                    expected_files = {ROUTE_FILE} | ({SAMPLED_FILE} if route["sampled_state"] == "present" else set())
+                    require(set(route["files"]) == expected_files)
+                    for name in expected_files:
+                        save(name, read_private(scratch / name, sender.pw_uid, 0o600))
+                        require(files[name] == route["files"][name])
+                    metadata["route_authority"] = {key: value for key, value in route.items() if key != "files"}
             def prepublish(bundle, digest):
                 # Import lazily: the offline reviewer reuses these byte
                 # validators, but does not call the live capture path.
