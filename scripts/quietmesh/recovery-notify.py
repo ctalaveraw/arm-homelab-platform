@@ -18,6 +18,7 @@ from pathlib import Path
 # The deployment uses Python isolated mode (-I), so import only the sibling
 # module installed alongside this root-owned script, never the working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import notification_activation as activation
 import notification_archive as archive
 import notification_core as core
 import notification_gotify as gotify
@@ -40,6 +41,7 @@ ARCHIVES = BASE / "sender/archives"
 PROGRESS_STATE = BASE / "sender/progress-v1.sqlite3"
 PROGRESS_ARCHIVES = BASE / "sender/progress-archives"
 PAIR_ARCHIVES = BASE / "sender/pair-archives"
+ACTIVATION_ROOT = Path("/etc/quietmesh-notify")
 ELIGIBLE_ROOT = Path("/var/lib/quietmesh-notification-source")
 ELIGIBLE_SOURCE = "quietmesh.recovery-terminal"
 PHASES = (
@@ -1109,11 +1111,13 @@ def source_self_test():
 
 def _delivery_cycle(provider: DeliveryProvider, legacy_status_send, profile, policy, minutes,
                     milestone_percent, state_path, sample_path, events_path, wall_clock, monotonic_clock,
-                    *, progress_path=None):
+                    *, progress_path=None, ingest=None):
     """Shared sender lock; optional progress path is rehearsal-only, not a live setting."""
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
     with sender_lock(state_path):
+        if ingest is not None:
+            ingest()
         result = core.dispatch_burst(events_path, provider.send, wall_clock, monotonic_clock)
         if result["accepted"]:
             print("Explicit notifications: provider accepted", result["accepted"], "stop:", result["stop"])
@@ -1141,7 +1145,8 @@ def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile=
                    policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
     """Existing live cycle; never opts into operation-progress dispatch."""
     _delivery_cycle(provider, legacy_status_send, profile, policy, minutes, milestone_percent,
-                    STATE, SAMPLE, EVENTS, now, time.monotonic)
+                    STATE, SAMPLE, EVENTS, now, time.monotonic,
+                    ingest=lambda: poll_trusted_source(profile))
 
 
 def load_provider_credentials():
@@ -1178,17 +1183,52 @@ def admit_terminal_page(state_path, events_path, progress_path, page, fences, cu
         return sources.admit_page_with_fences(events_path, progress_path, page, fences, current, profile)
 
 
-def trusted_source_review():
-    """Read-only candidate from a separate local producer, never audit v1."""
+def eligible_snapshot(current):
     import grp
     import pwd
 
+    return trusted_source.read_snapshot(ELIGIBLE_ROOT, pwd.getpwnam("runner").pw_uid,
+                                        grp.getgrnam("quietmesh-notify").gr_gid, ELIGIBLE_SOURCE, current)
+
+
+def cutover_snapshot(current):
+    # A concurrently developed standalone admission path uses this marker.
+    # Never run two ownership schemes against the same durable source cursor.
+    if (ELIGIBLE_ROOT / "approval.json").exists() or (ELIGIBLE_ROOT / "approval.json").is_symlink():
+        raise trusted_source.TrustHold("alternate source approval exists")
+    return eligible_snapshot(current)
+
+
+def poll_trusted_source(profile):
+    try:
+        result = activation.poll(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE, cutover_snapshot, now(), profile)
+        if result["state"] == "active":
+            print("Trusted terminal source:", json.dumps(result, sort_keys=True), flush=True)
+    except Exception as exc:  # noqa: BLE001 - source holds must not suppress existing delivery.
+        print("HOLD trusted terminal source; existing delivery continues:", safe_failure(exc), flush=True)
+
+
+def control_trusted_source(action, expected=None):
+    require_state_mount()
+    if os.geteuid() != 0:
+        raise ValueError("owner authorization required")
+
+    def sender_action(mode):
+        subprocess.run(["/usr/sbin/runuser", "-u", "quietmesh-notify", "-g", "quietmesh-notify", "--",
+                        "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), mode],
+                       check=True, timeout=30)
+
+    return activation.control(ACTIVATION_ROOT, action, cutover_snapshot, now(),
+                              initialize=sender_action, expected=expected)
+
+
+def trusted_source_review():
+    """Read-only candidate from a separate local producer, never audit v1."""
     if not ELIGIBLE_ROOT.exists() and not ELIGIBLE_ROOT.is_symlink():
         return {"state": "not_provisioned", "activation_authorized": False,
                 "production_cursor_advanced": False, "events_enqueued": 0}
     current = now()
-    value = trusted_source.read_snapshot(ELIGIBLE_ROOT, pwd.getpwnam("runner").pw_uid,
-                                         grp.getgrnam("quietmesh-notify").gr_gid, ELIGIBLE_SOURCE, current)
+    value = eligible_snapshot(current)
     return {"state": "eligible_contract_review", "candidate": trusted_source.candidate(value, current),
             "activation_authorized": False, "production_cursor_advanced": False, "events_enqueued": 0}
 
@@ -1232,6 +1272,78 @@ def paired_integration_self_test():
         else:
             raise ValueError("trusted source drift fixture failed")
     print("PASS isolated trusted source cutoff, prefix binding, paired terminal admission and paired restore; no production activation or delivery")
+
+
+def activation_self_test():
+    """Exercise the real local control/poll path with an isolated memory provider."""
+    current = 1798271000
+    stamp = dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat()
+    uid = os.geteuid()
+    with tempfile.TemporaryDirectory(prefix="quietmesh-activation-") as directory:
+        root = Path(directory)
+        config, events, progress_path, state = (root / name for name in ("config", "events", "progress", "state"))
+        source = "fixture.source"
+        snapshot = {"schema": trusted_source.SCHEMA, "source": source, "stream": "a" * 32,
+                    "published_at": stamp, "rows": []}
+
+        def load_snapshot(_):
+            return snapshot
+
+        def initialize(mode):
+            with sender_lock(state):
+                activation.initialize_source(config, mode, events, progress_path, load_snapshot, current, uid)
+
+        def control(action, expected=None):
+            return activation.control(config, action, load_snapshot, current, initialize, expected, uid)
+
+        def poll():
+            return activation.poll(config, events, progress_path, load_snapshot, current, uid=uid)
+
+        with closing(core.connect(events)):
+            pass
+        events.chmod(0o600)
+        if poll()["state"] != "not_authorized":
+            raise ValueError("unauthorized source fixture failed")
+        candidate = control("prepare")
+        if poll()["state"] != "not_authorized" or sources.inspect_all(events)["count"]:
+            raise ValueError("review changed state")
+        control("activate", candidate["candidate_sha256"])
+        receipt = receipt_test_batch(current)["receipts"][0]
+        receipt["source"] = source
+        fence = {name: receipt[name] for name in
+                 ("source", "receipt_id", "operation_id", "correlation_id", "occurred_at")}
+        fence.update(attempt=1, outcome="completed")
+        snapshot["rows"].append({"row": {"cursor": 1, "origin": "native", "delivery_eligible": True,
+                                         "receipt": receipt}, "fence": fence})
+
+        class MemoryProvider:
+            def __init__(self):
+                self.accepted = []
+
+            def send(self, presentation):
+                self.accepted.append(presentation)
+
+        provider = MemoryProvider()
+        _delivery_cycle(provider, None, "concise", "normal", 15, 0, state, root / "sample", events,
+                        lambda: current, lambda: 100, ingest=poll)
+        if len(provider.accepted) != 1 or core.inspect(events)["accepted"] != 1 or poll()["created"]:
+            raise ValueError("trusted poll delivery or dedup fixture failed")
+        control("pause")
+        if poll()["state"] != "paused":
+            raise ValueError("pause fixture failed")
+        control("resume")
+        if poll()["cursor"] != 1:
+            raise ValueError("resume cursor fixture failed")
+        progress_path.unlink()
+        try:
+            poll()
+        except (ValueError, OSError):
+            pass
+        else:
+            raise ValueError("lost progress half was not held")
+        if progress_path.exists():
+            raise ValueError("scheduled polling recreated a missing half")
+    print("PASS isolated owner approval, sender poll, replay-safe local admission, pause/resume and missing-half hold; no production delivery")
 
 
 def provider_self_test():
@@ -1640,6 +1752,17 @@ if __name__ == "__main__":
             paired_integration_self_test()
         elif sys.argv[1:] == ["trusted-source-review"]:
             print(json.dumps(trusted_source_review(), indent=2))
+        elif sys.argv[1:] == ["activation-self-test"]:
+            activation_self_test()
+        elif sys.argv[1:] in (["prepare-activation"], ["pause-activation"], ["resume-activation"]):
+            print(json.dumps(control_trusted_source(sys.argv[1].split("-")[0]), indent=2))
+        elif len(sys.argv) == 3 and sys.argv[1] == "activate-trusted-source":
+            print(json.dumps(control_trusted_source("activate", sys.argv[2]), indent=2))
+        elif sys.argv[1:] in (["initialize-pending"], ["verify-paused"]):
+            require_state_mount()
+            with sender_lock(STATE):
+                print(json.dumps(activation.initialize_source(
+                    ACTIVATION_ROOT, sys.argv[1], EVENTS, PROGRESS_STATE, cutover_snapshot, now()), indent=2))
         elif sys.argv[1:] == ["pair-archive-export"]:
             require_state_mount()
             os.umask(0o077)
@@ -1737,6 +1860,7 @@ if __name__ == "__main__":
                               "progress_state_inventory": progress_inventory,
                               "progress_dispatch_readiness": progress_state.dispatch_readiness(progress_inventory),
                               "progress_archive_inventory": archive.inspect(PROGRESS_ARCHIVES, "progress"),
+                              "trusted_source_activation": activation.inventory(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE),
                               "pair_archive_inventory": archive.inspect(PAIR_ARCHIVES, "pair")}, indent=2))
         elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
