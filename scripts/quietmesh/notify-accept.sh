@@ -3,8 +3,8 @@
 set -euo pipefail
 
 mode=${1:---read-only}
-if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health && "$mode" != --test-provider && "$mode" != --test-wave && "$mode" != --test-lifecycle && "$mode" != --test-readiness && "$mode" != --test-archive && "$mode" != --test-integration && "$mode" != --review-cutover && "$mode" != --test-progress && "$mode" != --test-progress-state && "$mode" != --test-bounded-provider && "$mode" != --test-paired && "$mode" != --backup-paired && "$mode" != --review-trusted-source ) ]]; then
-    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health|--test-provider|--test-wave|--test-lifecycle|--test-readiness|--test-archive|--test-integration|--review-cutover|--test-progress|--test-progress-state|--test-bounded-provider|--test-paired|--backup-paired|--review-trusted-source]" >&2
+if [[ ( "$mode" == --activate-trusted-source && $# != 2 ) || ( "$mode" != --activate-trusted-source && $# -gt 1 ) || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health && "$mode" != --test-provider && "$mode" != --test-wave && "$mode" != --test-lifecycle && "$mode" != --test-readiness && "$mode" != --test-archive && "$mode" != --test-integration && "$mode" != --review-cutover && "$mode" != --test-progress && "$mode" != --test-progress-state && "$mode" != --test-bounded-provider && "$mode" != --test-paired && "$mode" != --backup-paired && "$mode" != --review-trusted-source && "$mode" != --test-activation && "$mode" != --prepare-activation && "$mode" != --activate-trusted-source && "$mode" != --pause-activation && "$mode" != --resume-activation ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health|--test-provider|--test-wave|--test-lifecycle|--test-readiness|--test-archive|--test-integration|--review-cutover|--test-progress|--test-progress-state|--test-bounded-provider|--test-paired|--backup-paired|--review-trusted-source|--test-activation|--prepare-activation|--activate-trusted-source SHA256|--pause-activation|--resume-activation]" >&2
     exit 2
 fi
 expected=home-phy-srv-deb-gitops-controller-01
@@ -22,7 +22,7 @@ if [[ "$label" != storage_sdcard ]]; then
 fi
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 program=/usr/local/libexec/quietmesh-recovery-notify.py
-for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notification_archive.py:/usr/local/libexec/notification_archive.py" "notification_provider.py:/usr/local/libexec/notification_provider.py" "notification_gotify.py:/usr/local/libexec/notification_gotify.py" "notification_receipts.py:/usr/local/libexec/notification_receipts.py" "notification_source.py:/usr/local/libexec/notification_source.py" "notification_trusted_source.py:/usr/local/libexec/notification_trusted_source.py" "notification_policy.py:/usr/local/libexec/notification_policy.py" "notification_progress.py:/usr/local/libexec/notification_progress.py" "notification_progress_state.py:/usr/local/libexec/notification_progress_state.py" "notification_journal_audit.py:/usr/local/libexec/notification_journal_audit.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
+for pair in "recovery-notify.py:$program" "notification_core.py:/usr/local/libexec/notification_core.py" "notification_activation.py:/usr/local/libexec/notification_activation.py" "notification_archive.py:/usr/local/libexec/notification_archive.py" "notification_provider.py:/usr/local/libexec/notification_provider.py" "notification_gotify.py:/usr/local/libexec/notification_gotify.py" "notification_receipts.py:/usr/local/libexec/notification_receipts.py" "notification_source.py:/usr/local/libexec/notification_source.py" "notification_trusted_source.py:/usr/local/libexec/notification_trusted_source.py" "notification_policy.py:/usr/local/libexec/notification_policy.py" "notification_progress.py:/usr/local/libexec/notification_progress.py" "notification_progress_state.py:/usr/local/libexec/notification_progress_state.py" "notification_journal_audit.py:/usr/local/libexec/notification_journal_audit.py" "notify-sample.sh:/usr/local/libexec/quietmesh-notify-sample"; do
     src=${pair%%:*}
     dest=${pair#*:}
     if ! cmp -s -- "$source_dir/$src" "$dest"; then
@@ -59,6 +59,16 @@ elif [[ "$mode" == --backup-paired ]]; then
     notify pair-archive-export
 elif [[ "$mode" == --review-trusted-source ]]; then
     notify trusted-source-review
+elif [[ "$mode" == --test-activation ]]; then
+    notify activation-self-test
+elif [[ "$mode" == --prepare-activation ]]; then
+    /usr/bin/python3 -IB "$program" prepare-activation
+elif [[ "$mode" == --activate-trusted-source ]]; then
+    /usr/bin/python3 -IB "$program" activate-trusted-source "$2"
+elif [[ "$mode" == --pause-activation ]]; then
+    /usr/bin/python3 -IB "$program" pause-activation
+elif [[ "$mode" == --resume-activation ]]; then
+    /usr/bin/python3 -IB "$program" resume-activation
 elif [[ "$mode" == --test-progress-state ]]; then
     notify progress-state-self-test
 elif [[ "$mode" == --test-progress ]]; then
@@ -151,6 +161,10 @@ elif [[ "$mode" == --backup-paired ]]; then
     echo "PASS explicit private paired archive and disposable restore rehearsal; no production restoration."
 elif [[ "$mode" == --review-trusted-source ]]; then
     echo "PASS read-only producer review; no activation or delivery."
+elif [[ "$mode" == --test-activation ]]; then
+    echo "PASS isolated activation, pause/resume and sender polling; no production activation or delivery attempted."
+elif [[ "$mode" == --prepare-activation || "$mode" == --activate-trusted-source || "$mode" == --pause-activation || "$mode" == --resume-activation ]]; then
+    echo "PASS explicit owner source control; no synchronous provider delivery attempted."
 elif [[ "$mode" == --test-progress-state ]]; then
     echo "PASS controller inspection and isolated durable progress state test; no delivery attempted."
 elif [[ "$mode" == --test-bounded-provider ]]; then

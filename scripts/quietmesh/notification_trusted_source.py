@@ -1,4 +1,4 @@
-"""Separate eligible snapshot contract; no production activation or polling.
+"""Separate eligible snapshot contract; activation and polling delegated to the owner gate.
 
 Trust is local OS ownership, not a signature or arbitrary MCP response. A
 reviewed producer must provision this separate root, never promote v1 audit.

@@ -160,6 +160,7 @@
         group: root
         mode: "{{ item.mode }}"
       loop:
+        - {src: notification_activation.py, dest: notification_activation.py, mode: '0644'}
         - {src: notification_archive.py, dest: notification_archive.py, mode: '0644'}
         - {src: notification_journal_audit.py, dest: notification_journal_audit.py, mode: '0644'}
         - {src: notification_progress_state.py, dest: notification_progress_state.py, mode: '0644'}

@@ -1273,18 +1273,17 @@ any existing row; append-only, no truncation/replacement or silent rotation.
 
 Review reads only this fixed path under sender identity and reports an exact
 candidate initial cursor, prefix hash and cutoff timestamp with
-`activation_authorized=false`. The dormant consumer requires separately
-authenticated owner approval and explicit existing cursor initialization;
-no production activation CLI is provided. Start after the entire approved
+`activation_authorized=false`. The consumer requires separately authenticated owner approval and explicit
+cursor initialization through the owner cutover below. Start after the entire approved
 head, skip events occurring before the fixed cutoff even if published later,
 and bind the complete prior and next prefixes into the durable last-page
 digest. A later change to any earlier row, shrink, replacement stream, stale
 publication or mismatched approved cutoff holds. Terminal event, cursor and
 attempt fence commit together; no schema migration. The producer must
 publish new verified receipts, not republish historical recovery as live.
-Only the proposed consumer contract and disposable integration are shipped;
-actual production polling, activation authority and a native terminal phone
-receipt remain explicit subsequent gates.
+The owner-approved polling path is shipped but disabled by default. Native
+producer provisioning, explicit activation and a native terminal phone
+receipt remain separate acceptance gates.
 
 ```sh
 sudo bash scripts/quietmesh/notify-accept.sh --review-trusted-source
@@ -1292,3 +1291,64 @@ sudo bash scripts/quietmesh/notify-accept.sh --review-trusted-source
 
 Normal result before producer provision is `not_provisioned`; this is not a
 failure of Gotify or a request to change the legacy audit eligibility flag.
+
+### Owner-approved native terminal cutover
+
+The sender now checks a **separate eligible producer** each normal timer tick only
+after explicit owner activation. The older v1 journal stays read-only and is
+never promoted. This does not activate operation-progress observation or
+dispatch. No new timer, credential, tunnel, or recovery execution is needed.
+Deploying the code alone does not authorize admission.
+
+After an eligible producer has been independently deployed, verify its local
+owner/group/mode, stream identity, exact schema and fresh publication using:
+
+```bash
+sudo bash scripts/quietmesh/notify-accept.sh --test-activation
+sudo bash scripts/quietmesh/notify-accept.sh --review-trusted-source
+sudo bash scripts/quietmesh/notify-accept.sh --backup-paired
+sudo bash scripts/quietmesh/notify-accept.sh --prepare-activation
+```
+
+Review the printed candidate (source, stream, existing row count/cursor, prefix
+hash and prospective cutoff). Only authorize the exact candidate, not a
+guessed cursor. Copy its printed candidate SHA-256 within 15 minutes:
+
+```bash
+sudo bash scripts/quietmesh/notify-accept.sh --activate-trusted-source CANDIDATE_SHA256
+```
+
+The root-owned configuration directory `/etc/quietmesh-notify` is created by
+explicit preparation, not deployment. The sealed installed program publishes
+a root-owned pending approval, initializes the cursor under the existing
+sender identity and shared sender lock, then atomically publishes the active
+approval. A failed/interrupted initialization remains pending; retry the
+same explicit digest after resolving the hold. An already active approval
+cannot be overwritten or initialized again. Scheduled ingestion never
+initializes a cursor or recreates a missing pair. Initial review excludes
+the entire existing prefix, and later historical occurrences before the
+cutoff are skipped. An append-only fresh snapshot is required on each poll.
+One bounded page is admitted under the normal sender lock before urgent
+delivery; no source credentials or provider payloads are printed. Source
+holds are redacted and do not prevent existing queued or sampled delivery.
+A successful provider HTTP response is not proof of device receipt.
+
+Inspect with `--read-only` (local approval/cursor state) and
+`--review-trusted-source` (current upstream freshness and candidate).
+Pause/resume **future admission** without clearing the cursor or queue:
+
+```bash
+sudo bash scripts/quietmesh/notify-accept.sh --pause-activation
+sudo bash scripts/quietmesh/notify-accept.sh --resume-activation
+```
+
+A tick already in flight may finish; queued notifications continue normally.
+Resume verifies the original approval and paired state rather than resetting
+the cursor. Preserve the root approval separately in authorized host backups;
+paired archives contain the event and progress ledgers, not root configuration.
+Production restore is not automated: restoring an earlier pair may replay
+provider-accepted events, so do not restore or reset an active pair without
+explicit reconciliation. Capacity remains bounded; no automatic compaction,
+stream rotation, or historical fallback. A real post-cutoff native operation,
+provider acceptance, phone receipt, duplicate suppression and boot persistence
+are required before declaring end-to-end production acceptance.
