@@ -49,6 +49,20 @@ class ActivationTests(unittest.TestCase):
         self.control("activate", candidate["candidate_sha256"])
         return candidate
 
+    def test_missing_producer_and_invalid_candidate_have_distinct_safe_holds(self):
+        with self.assertRaises(trusted.TrustHold) as missing:
+            self.control("activate", "0" * 64)
+        self.assertIn("no prepared activation candidate", notify.safe_failure(missing.exception))
+        with self.assertRaises(trusted.TrustHold) as invalid:
+            self.control("activate", "CANDIDATE_SHA256")
+        self.assertIn("exact 64-character", notify.safe_failure(invalid.exception))
+        with self.assertRaises(trusted.TrustHold) as absent:
+            trusted.read_snapshot(self.root / "absent", self.uid, os.getegid(),
+                                  self.value["source"], NOW, self.uid)
+        self.assertIn("not provisioned", notify.safe_failure(absent.exception))
+        self.assertNotIn("secret", notify.safe_failure(trusted.TrustHold("secret")))
+        self.assertFalse(self.config.exists())
+
     def test_real_isolated_cycle(self):
         notify.activation_self_test()
 

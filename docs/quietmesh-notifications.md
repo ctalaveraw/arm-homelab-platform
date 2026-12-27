@@ -1359,3 +1359,56 @@ explicit reconciliation. Capacity remains bounded; no automatic compaction,
 stream rotation, or historical fallback. A real post-cutoff native operation,
 provider acceptance, phone receipt, duplicate suppression and boot persistence
 are required before declaring end-to-end production acceptance.
+
+### Troubleshooting the first cutover
+
+The notification playbook installs the consumer only. A review result of
+`not_provisioned` requires the separate parent producer playbook after the
+sealed MCP release is active; it is not a successful eligible review. Check
+the publisher service/timer, the fixed source root and publication, and then
+repeat `--review-trusted-source`. Explicit producer review now exits nonzero when the producer is absent or
+not ready, even if its read-only probe executed successfully. Do not prepare
+or approve a cutoff until review succeeds. If preparation holds there is no candidate digest to approve;
+do not paste the literal placeholder. The activation command now reports
+fixed, redacted categories for missing producer/stream/publication, stale
+heartbeat, invalid ownership, missing/expired candidate and digest mismatch.
+No category relaxes the trust check or authorizes an event.
+
+### Authenticated progress producer contract (read-only review)
+
+The parent producer may publish `public/progress.json` under the same
+`/var/lib/quietmesh-notification-source` root, stream identity, OS owner/group
+and atomic canonical JSON convention as `eligible.json`. Maximum 2 MiB,
+256 current scopes, exact `quietmesh.notification.progress-snapshot.v1`
+fields:
+
+- `schema`, `source`, `stream`, `published_at`;
+- `terminal_cursor` (the entire current eligible terminal head row count);
+- `terminal_prefix_sha256` (the exact existing terminal prefix digest);
+- `observations` (latest unique scopes, each a validated
+  `quietmesh.notification.progress-observation.v1`).
+
+Publish progress after the terminal heartbeat from the same evidence epoch,
+with an immutable terminal prefix. Use the exact native operation/correlation/
+attempt identity that terminal fences use: no fabricated totals, inferred
+attempts, or aggregate recovery counters. Sequence and observation timestamps
+must be stable/monotonic per scope; a heartbeat must not rewrite old sample
+timestamps. An empty list is a valid no-active-progress observation, not
+terminal success. Omission is not retirement or proof of completion. Never
+include an attempt already fenced in the terminal head. Stale observations
+are counted but must never be eligible for delivery. Terminal and progress
+publication must each be fresh within 300 seconds; a mismatched head or
+inconsistent publication epoch holds until the next coherent snapshot.
+
+```bash
+sudo bash scripts/quietmesh/notify-accept.sh --review-trusted-progress
+```
+
+This review validates metadata, stream, exact terminal prefix, unique scopes,
+timestamps and terminal fences. It exposes only counts and the prefix/stream
+identity, and does not initialize state, queue an event or activate progress
+delivery. The remaining live progress dispatch wave must bind a separate
+explicit owner gate to the terminal authorization, catch up the terminal
+cursor first, and dispatch only fresh scopes actually present in the current
+authenticated snapshot. No stale pending progress should be sent while the
+producer is absent, held or no longer advertises that scope.
