@@ -50,9 +50,33 @@
     - gateway/receipt_ledger.py
     - gateway/terminal_snapshot.py
     - ops/receipt_ledger.py
+    - ops/host_observe.py
     - ops/controller_receipt.py
     - ops/terminal_publish.py
     - config/recovery-compare02.json
+
+# Older sealed releases predate this module. Reconcile the optional file rather
+# than letting an old installed copy mask a missing dependency on rollback.
+- name: Check sealed historical terminal module
+  ansible.builtin.stat:
+    path: "{{ quietmesh_release_path }}/gateway/historical_terminal.py"
+  register: quietmesh_historical_module
+
+- name: Install historical terminal module when supplied by release
+  ansible.builtin.copy:
+    remote_src: true
+    src: "{{ quietmesh_release_path }}/gateway/historical_terminal.py"
+    dest: /usr/local/lib/quietmesh-terminal/gateway/historical_terminal.py
+    owner: root
+    group: root
+    mode: '0644'
+  when: quietmesh_historical_module.stat.exists
+
+- name: Remove historical terminal module absent from sealed release
+  ansible.builtin.file:
+    path: /usr/local/lib/quietmesh-terminal/gateway/historical_terminal.py
+    state: absent
+  when: not quietmesh_historical_module.stat.exists
 
 - name: Install fixed local receipt launcher
   ansible.builtin.copy:
@@ -62,6 +86,16 @@
     group: root
     mode: '0755'
 
+# Import the actual standalone bundle as the runtime identity without
+# touching the durable journal. --help exits before publication.
+- name: Verify installed receipt producer imports
+  ansible.builtin.command:
+    argv:
+      - /usr/local/sbin/quietmesh-terminal-receipts
+      - --help
+  become_user: runner
+  changed_when: false
+
 - name: Validate producer and publish current bounded snapshot
   ansible.builtin.command:
     argv:
@@ -69,4 +103,6 @@
       - publish
   become_user: runner
   register: quietmesh_terminal_snapshot
-  changed_when: (quietmesh_terminal_snapshot.stdout | from_json).changed | bool
+  changed_when: >-
+    quietmesh_terminal_snapshot.rc == 0 and
+    (quietmesh_terminal_snapshot.stdout | from_json).changed | bool
