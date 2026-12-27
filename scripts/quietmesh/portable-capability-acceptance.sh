@@ -32,6 +32,12 @@ if [[ -f tests/test_portable_host_inventory.py ]]; then
 else
     echo 'Host inventory and route disposition suite absent on this earlier reviewed commit; not accepted'
 fi
+if [[ -f tests/test_portable_reviewed_exports.py ]]; then
+    python3 -B -m unittest discover -s tests -p test_portable_reviewed_exports.py -v
+    python3 -B -m gateway.reviewed_exports manifest --service http_readonly
+else
+    echo 'Reviewed export and process topology suite absent on this earlier reviewed commit; not accepted'
+fi
 python3 -B -m gateway.portable_benchmark --attempts 3
 python3 -B -m gateway.portable_bundle build "$tmp/review.pyz"
 python3 -B -m gateway.portable_bundle verify "$tmp/review.pyz"
