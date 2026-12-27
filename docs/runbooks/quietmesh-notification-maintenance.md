@@ -1,7 +1,9 @@
-# Coordinated QuietMesh maintenance and acceptance
+# Notification acceptance addendum for coordinated maintenance
 
 Prepared offline; this document neither authorizes a maintenance window nor
-starts one. The storage owner reconciles the census before any live deployment,
+starts one. This complements the parent master checklist at
+`docs/quietmesh-coordinated-maintenance.md` (ARM PR #112); the parent owns
+gateway/native rollout. The storage owner reconciles the census before any live deployment,
 restart, reboot, cutover, migration or storage mutation. Ordinary existing
 read-only observations and existing Gotify delivery remain independent.
 
@@ -18,9 +20,10 @@ Estimates for a solo operator, not measured production runtimes:
 | Verify ordinary timer cycles, receipt audit, optional labeled phone canary | 10–20 min |
 | Buffer for diagnosis/rollback | 30–45 min |
 
-Reserve **2–3 hours** for a clean controller-first release; allow **3–4 hours**
-if native rollout, independent target provisioning or controller reboot acceptance
-is also approved. A cold dependency download, failed gate or slow build can
+Reserve **four hours** for the coordinated controller-first window, as in
+the parent checklist. A clean baseline may take two to three hours; target
+provisioning or separately approved controller reboot can use the remainder.
+Native rollout needs its own placement-aware plan and may require a later window. A cold dependency download, failed gate or slow build can
 exceed this. Real native progress/terminal phone receipt may require a later
 naturally occurring eligible operation; do not generate recovery work just to
 finish the clock. Physical Android acceptance and each optional provider's
@@ -32,7 +35,8 @@ estimate and must be sized independently.
 - Review and merge only tested source changes; pin full ARM and MCP commits
   and previously active sealed release. Run the notification fixture batch
   with `bash scripts/quietmesh/notification-offline-acceptance.sh` and the
-  parent's `make check` and canonical portable capability acceptance.
+  parent's `make check` and canonical portable capability acceptance:
+  `bash scripts/quietmesh/portable-capability-acceptance.sh MCP_CHECKOUT REVIEWED_40_HEX_COMMIT`.
 - Record installed-vs-candidate file and schema inventory from existing
   evidence; do not confuse source aliases with deployed paths. Parent
   maintains the native catalog and legacy bridge. All 403 declarations
@@ -60,8 +64,10 @@ estimate and must be sized independently.
 3. **Parent first.** Follow the reviewed [native release instructions](../quietmesh-release.md).
    Stage the immutable MCP commit, build and seal before activation. Use
    gateway-only mode only if the reviewed native artifact byte-comparison
-   passes; native artifact differences require separate native owner
-   clearance and the existing full rollout path. A build failure leaves
+   passes. If the guard holds on native differences, stop, not --rollout as
+   a workaround: the current full native rollout assumes legacy /root staging
+   and site-specific IPs, and needs placement-aware review and separate native
+   owner clearance. A build failure leaves
    the current gateway active. Confirm the exact native catalog, local
    stdio and ingress health, existing authorized host observations, fresh
    authenticated terminal and progress publication, unchanged source
