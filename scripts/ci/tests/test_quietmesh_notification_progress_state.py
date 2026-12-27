@@ -250,9 +250,8 @@ class ProgressStateTests(unittest.TestCase):
             original(*args)
             raise RuntimeError("fixture interruption before pending admission")
 
-        with patch.object(state, "record_in_transaction", side_effect=interrupted):
-            with self.assertRaises(RuntimeError):
-                state.queue(self.path, self.second, NOW, milestone_percent=10)
+        with patch.object(state, "record_in_transaction", side_effect=interrupted), self.assertRaises(RuntimeError):
+            state.queue(self.path, self.second, NOW, milestone_percent=10)
         self.assertEqual(state.record(self.path, self.first, NOW)["state"], "replayed")
         self.assertEqual(state.inspect(self.path)["pending_scopes"], 0)
         self.assertEqual(state.queue(self.path, self.second, NOW, milestone_percent=10)["pending"], "queued")
