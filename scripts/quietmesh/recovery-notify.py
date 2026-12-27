@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,7 +24,7 @@ import notification_journal_audit as journal_audit
 import notification_policy as cadence
 import notification_receipts as receipts
 import notification_source as sources
-from notification_provider import DeliveryProvider, Presentation
+from notification_provider import DeliveryProvider, Presentation, validate_presentation
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
@@ -35,6 +36,7 @@ PHASES = (
     "capture_admission_required", "admission_observed_recheck_required",
 )
 MAX_AGE = 300
+MAX_STATUS_BYTES = 16384
 
 
 def timestamp(value):
@@ -118,11 +120,14 @@ def projection(raw, now):
 
 
 def write_json(path, data, mode):
+    encoded = json.dumps(data, sort_keys=True).encode() + b"\n"
+    if len(encoded) > MAX_STATUS_BYTES:
+        raise ValueError("oversized status write")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
         try:
             os.fchmod(handle.fileno(), mode)
-            handle.write(json.dumps(data, sort_keys=True).encode() + b"\n")
+            handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
             os.replace(temporary, path)
@@ -137,8 +142,8 @@ def write_json(path, data, mode):
 
 def read_json(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
-        data = handle.read(16385)
-    if len(data) > 16384:
+        data = handle.read(MAX_STATUS_BYTES + 1)
+    if len(data) > MAX_STATUS_BYTES:
         raise ValueError("oversized status")
     return json.loads(data)
 
@@ -324,7 +329,7 @@ def safe_failure(exc):
         return "explicit event ID conflicts with recorded content"
     if isinstance(exc, core.LedgerFull):
         return "explicit event ledger full; operator maintenance required"
-    if isinstance(exc, ValueError):
+    if isinstance(exc, (ValueError, TypeError)):
         return "input or status validation failed"
     return "unexpected operation failure"
 
@@ -576,22 +581,50 @@ def pending_status_decision(pending, last, current, value, policy):
     return cadence.pending_decision(important, stale, superseded, policy)
 
 
-def attempt_status(state_path, state, current, send):
+def pending_format(pending):
+    """Distinguish neutral v2 status presentation from both legacy forms."""
+    if pending is None:
+        return None
+    if "presentation" in pending:
+        if "payload" in pending or "message" in pending:
+            raise ValueError("mixed pending status formats")
+        validate_presentation(pending["presentation"])
+        return "neutral"
+    if "payload" in pending:
+        payload = pending["payload"]
+        if (not isinstance(payload, dict) or set(payload) != {"title", "message", "priority"}
+                or not isinstance(payload["title"], str) or not isinstance(payload["message"], str)
+                or type(payload["priority"]) is not int or not 0 <= payload["priority"] <= 10
+                or ("message" in pending and pending["message"] != payload["message"])):
+            raise ValueError("invalid legacy status payload")
+        return "legacy_payload"
+    if not isinstance(pending.get("message"), str):
+        raise TypeError("missing or invalid pending status presentation")
+    return "legacy_message"
+
+
+def attempt_status(state_path, state, current, send, legacy_send=None):
     """Precommit attempt budget; a lost acknowledgement is not acceptance."""
     pending = state["pending"]
+    format_name = pending_format(pending)
+    if format_name == "neutral":
+        transport, presentation = send, pending["presentation"]
+    else:
+        if legacy_send is None:
+            raise ValueError("legacy status requires matching provider")
+        transport = legacy_send
+        presentation = pending.get("payload") if format_name == "legacy_payload" else {
+            "title": "QuietMesh recovery", "message": pending["message"], "priority": 5}
     pending.update(cadence.record_attempt(pending, current))
     write_json(state_path, state, 0o600)
-    payload = pending.get("payload")
-    if payload is None:
-        payload = {"title": "QuietMesh recovery", "message": pending["message"], "priority": 5}
-    send(payload)
+    transport(presentation)
     accepted = {"last": pending["value"], "pending": None, "last_sent_at": current}
     write_json(state_path, accepted, 0o600)
     return accepted
 
 
 def reconcile(state_path, sample_path, current, send, profile="concise", policy="normal",
-              minutes=cadence.DEFAULT_MINUTES):
+              minutes=cadence.DEFAULT_MINUTES, legacy_send=None):
     cadence.interval_seconds(minutes)
     if policy not in POLICIES:
         raise ValueError("unknown notification policy")
@@ -626,7 +659,7 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
         elif retry == "waiting":
             return False
         else:
-            state = attempt_status(state_path, state, current, send)
+            state = attempt_status(state_path, state, current, send, legacy_send)
             delivered = True
     exhausted = state.get("exhausted")
     if exhausted is not None and not meaningful_change(value, exhausted["value"]):
@@ -640,16 +673,14 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
             write_json(state_path, state, 0o600)
         return delivered
     event = notification_event(value, data, state["last"], current)
-    payload = render_event(event, profile)
+    presentation = render_status(event, profile)
     state["pending"] = {
-        "value": value, "event": event, "payload": payload,
-        "message": payload["message"],  # Older senders can still drain the outbox.
-        **carry,
+        "value": value, "event": event, "presentation": presentation, **carry,
     }
     write_json(state_path, state, 0o600)
     if cadence.retry_decision(state["pending"], current) == "waiting":
         return delivered
-    attempt_status(state_path, state, current, send)
+    attempt_status(state_path, state, current, send, legacy_send)
     return True
 
 
@@ -675,6 +706,26 @@ def sender_lock(state_path):
         except BlockingIOError as exc:
             raise SenderBusy("sender busy") from exc
         yield
+
+
+def prepare_gotify_rollback(state_path):
+    """Convert only a neutral pending status for an explicitly paused rollback."""
+    with sender_lock(state_path):
+        try:
+            state = read_json(state_path)
+        except FileNotFoundError:
+            return "no_pending"
+        pending = state["pending"]
+        if pending is None:
+            return "no_pending"
+        if pending_format(pending) != "neutral":
+            return "already_legacy"
+        cadence.retry_metadata(pending)
+        wire = gotify.payload(pending.pop("presentation"))
+        pending["payload"] = wire
+        pending["message"] = wire["message"]
+        write_json(state_path, state, 0o600)
+        return "converted"
 
 
 def rearm_decision(state, value, current):
@@ -783,6 +834,9 @@ def diagnose(state_path, sample_path, event_path, current, policy="normal", minu
         report["status_state"] = "initialized"
     pending = state["pending"]
     report["status_pending"] = pending is not None
+    report["status_pending_format"] = pending_format(pending)
+    report["urgent_burst_limit"] = core.MAX_BURST_EVENTS
+    report["urgent_burst_start_window_seconds"] = core.BURST_START_WINDOW_SECONDS
     age = state.get("last_sent_at")
     report["status_last_accepted_age_seconds"] = round(current - age) if type(age) in (float, int) else None
     important = important_transition(value, state["last"])
@@ -824,6 +878,18 @@ def require_state_mount():
     )
     if result.stdout.strip() != "storage_sdcard":
         raise ValueError("notification state mount unavailable")
+
+
+def require_sender_paused():
+    """Rollback preparation is an operator-only maintenance action."""
+    for unit, allowed in (("quietmesh-notify-send.timer", {"inactive"}),
+                          ("quietmesh-notify-send.service", {"inactive", "failed"})):
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", unit, "--property=ActiveState", "--value"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        if result.stdout.strip() not in allowed:
+            raise ValueError("pause timer and wait for sender before rollback")
 
 
 def enqueue_event(event, profile):
@@ -917,19 +983,17 @@ def source_self_test():
 
 
 
-def delivery_cycle(provider: DeliveryProvider, legacy_status_send, profile="concise",
+def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile="concise",
                    policy="normal", minutes=cadence.DEFAULT_MINUTES):
-    """Orchestrate one tick; the v1 persisted wire format is isolated separately."""
+    """Drain a bounded urgent burst first; both new paths share the provider."""
     cadence.interval_seconds(minutes)
     with sender_lock(STATE):
-        current = now()
-        # Explicit terminal/hold/action events always precede sampled progress and
-        # bypass quiet/normal coalescing. Failed entries back off independently.
-        outcome = core.dispatch_one(EVENTS, current, provider.send)
-        if outcome == "accepted":
-            print("Explicit notification: provider accepted")
+        result = core.dispatch_burst(EVENTS, provider.send, now, time.monotonic)
+        if result["accepted"]:
+            print("Explicit notifications: provider accepted", result["accepted"], "stop:", result["stop"])
             return
-        changed = reconcile(STATE, SAMPLE, current, legacy_status_send, profile, policy, minutes)
+        changed = reconcile(STATE, SAMPLE, now(), provider.send, profile, policy, minutes,
+                            legacy_send=legacy_status_send)
         print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
 
 
@@ -971,6 +1035,49 @@ def provider_self_test():
     print("PASS isolated provider contract and Gotify mapping; no network, credentials or delivery")
 
 
+def wave_self_test():
+    """Isolated neutral sample, rollback and urgent burst; no external I/O."""
+    current = 1798271000
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        state, sample, events = root / "state", root / "sample", root / "events"
+        # Missing feed yields a genuine synthetic observer-unavailable status,
+        # not a terminal operation claim.
+        def fail(_):
+            raise TimeoutError("fixture ambiguity")
+
+        try:
+            reconcile(state, sample, current, fail)
+        except TimeoutError:
+            pass
+        else:
+            raise ValueError("neutral retry fixture failed")
+        pending = read_json(state)["pending"]
+        if pending_format(pending) != "neutral" or pending["attempts"] != 1:
+            raise ValueError("neutral persistence fixture failed")
+        expected = gotify.payload(pending["presentation"])
+        if prepare_gotify_rollback(state) != "converted":
+            raise ValueError("rollback fixture failed")
+        legacy = read_json(state)["pending"]
+        if (pending_format(legacy) != "legacy_payload" or legacy["payload"] != expected
+                or legacy["attempts"] != 1 or legacy["next_at"] != pending["next_at"]):
+            raise ValueError("rollback retry metadata fixture failed")
+        sent = []
+        if not reconcile(state, sample, current + 60, fail, legacy_send=sent.append) or sent != [expected]:
+            raise ValueError("legacy replay fixture failed")
+        for _ in range(core.MAX_BURST_EVENTS + 1):
+            core.enqueue(events, test_event(current), current)
+        accepted = []
+        first = core.dispatch_burst(events, accepted.append, lambda: current, lambda: 0)
+        second = core.dispatch_burst(events, accepted.append, lambda: current, lambda: 0)
+        if (first != {"accepted": core.MAX_BURST_EVENTS, "stop": "event_limit"}
+                or second != {"accepted": 1, "stop": "empty"}
+                or len(accepted) != core.MAX_BURST_EVENTS + 1
+                or core.inspect(events)["pending"] != 0):
+            raise ValueError("bounded urgent drain fixture failed")
+    print("PASS isolated neutral sampled persistence, legacy rollback and bounded urgent drain; no production delivery")
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
@@ -986,10 +1093,16 @@ if __name__ == "__main__":
             journal_audit.self_test()
         elif sys.argv[1:] == ["journal-audit"]:
             print(json.dumps(asyncio.run(query_terminal_journal()), indent=2))
+        elif sys.argv[1:] == ["wave-self-test"]:
+            wave_self_test()
         elif sys.argv[1:] == ["provider-self-test"]:
             provider_self_test()
         elif sys.argv[1:] == ["delivery-health-self-test"]:
             delivery_health_self_test()
+        elif sys.argv[1:] == ["prepare-gotify-rollback"]:
+            require_state_mount()
+            require_sender_paused()
+            print("Sampled rollback:", prepare_gotify_rollback(STATE))
         elif sys.argv[1:] == ["rearm-sampled"]:
             require_state_mount()
             result = rearm_sampled(STATE, SAMPLE, now())
@@ -1046,6 +1159,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
