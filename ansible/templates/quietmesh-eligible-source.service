@@ -1,0 +1,20 @@
+[Unit]
+Description=QuietMesh independent eligible terminal receipt snapshot
+After=local-fs.target
+RequiresMountsFor=/var/lib/quietmesh-terminal /var/lib/quietmesh-notification-source /home/runner
+
+[Service]
+Type=oneshot
+User=runner
+Group=runner
+WorkingDirectory=/usr/local/lib/quietmesh-terminal
+ExecStart=/usr/bin/python3 -Bs -m ops.eligible_publish publish
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/quietmesh-terminal/journal /var/lib/quietmesh-notification-source/public
+TimeoutStartSec=45
