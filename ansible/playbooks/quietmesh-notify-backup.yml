@@ -29,6 +29,7 @@
         group: root
         mode: '0644'
       loop:
+        - notification_storage_layout.py
         - notification_recovery_backup.py
         - notification_operational_evidence.py
     - name: Install opt-in backup units

@@ -175,6 +175,7 @@ def target_review(mount, uuid):
         "target_capacity_or_entries")
     return {"state": "target_review_pass", "mount_uuid": uuid, "free_bytes": shutil.disk_usage(mount).free,
             "existing_bundles": len(entries), "capacity": backup.MAX_BUNDLES,
+            "visible_block_ancestry_disjoint": True, "physical_failure_domain_proven": False,
             "target_created": False, "production_restore": False}
 
 
@@ -200,6 +201,7 @@ def main():
     sub = parser.add_subparsers(dest="mode", required=True)
     sub.add_parser("list-receipts")
     sub.add_parser("boot-checkpoint")
+    sub.add_parser("layout-review")
     p = sub.add_parser("boot-verify")
     p.add_argument("before", type=Path)
     p.add_argument("after", type=Path)
@@ -213,6 +215,14 @@ def main():
     try:
         if args.mode == "boot-verify":
             report = compare(read_checkpoint(args.before), read_checkpoint(args.after))
+        elif args.mode == "layout-review":
+            require(os.geteuid() == 0, "root_required")
+            backup.notify_module().require_state_mount()
+            report = backup.storage_layout.classify_paths((
+                ("os_bootstrap", Path("/")), ("live_sender_state", backup.BASE),
+                ("owner_approval", backup.APPROVAL), ("terminal_journal", backup.TERMINAL),
+                ("eligible_producer", backup.ELIGIBLE), ("installed_library", backup.LIB),
+                ("installed_program", backup.PROGRAM)))
         elif args.mode in ("target-review", "verify-checkpoint"):
             require(os.geteuid() == 0, "root_required")
             backup.notify_module().require_state_mount()

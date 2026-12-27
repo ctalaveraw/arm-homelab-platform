@@ -48,8 +48,10 @@ installing any timer, check the target without creating directories:
       /usr/local/libexec/notification_operational_evidence.py target-review "$MOUNT" "$UUID"
 
 The review reports existing bundle count, capacity and free bytes.
-It checks distinct device and UUID but does not prove encryption or
-physical failure-domain independence. No data is copied.
+It checks distinct device, UUID, and disjoint visible block ancestry against
+all protected controller roots. Unknown topology or shared backing devices
+hold; success does not prove encryption or physical failure-domain
+independence. No data is copied. See [storage placement policy](../quietmesh-notification-storage-layout.md).
 
 Follow the [backup runbook](../quietmesh-notification-disaster-recovery.md)
 to configure the independent target and create the first explicit
