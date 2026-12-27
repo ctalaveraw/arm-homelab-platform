@@ -335,41 +335,72 @@ def pending_row(raw):
     return item, attempts, next_at, token, lease_until
 
 
+def queue_in_transaction(db, observation, initial, current, delivery_policy, minutes, milestone_percent):
+    """Coalesce one validated observation inside the caller's transaction."""
+    scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
+    raw = db.execute("SELECT observation,attempts,next_at,token,lease_until FROM pending WHERE scope=?",
+                     (scope,)).fetchone()
+    old = pending_row(raw) if raw is not None else None
+    if old is not None:
+        require(key(old[0], progress.IDENTITY) == scope)
+    result = record_in_transaction(db, observation, scope, attempt, initial, current,
+                                   delivery_policy, minutes, milestone_percent)
+    if result["state"] in ("recorded", "replayed", "rebased") and result["preview"]["decision"] in ELIGIBLE:
+        if old is None:
+            db.execute("INSERT INTO pending VALUES (?,?,0,?,NULL,NULL)",
+                       (scope, core.encode(observation), current))
+        elif old[0] != observation:
+            db.execute("UPDATE pending SET observation=?,token=NULL,lease_until=NULL WHERE scope=?",
+                       (core.encode(observation), scope))
+        result["pending"] = "exhausted" if old is not None and old[1] == MAX_ATTEMPTS else "queued"
+    return result
+
+
 def queue(path, observation, current, delivery_policy="normal", minutes=policy.DEFAULT_MINUTES,
           milestone_percent=0):
-    """Atomically record and coalesce an eligible latest observation, never send.
-
-    Retain an existing retry budget across replacements; an active claim may
-    not be replaced. A stale/suppressed candidate is never dispatched.
-    """
+    """Atomically record/coalesce a single observation; never send."""
     initial = progress.evaluate(observation, None, None, None, current, delivery_policy, minutes,
                                 milestone_percent)
     if initial["decision"] == "stale_observation":
         return outcome("stale", initial)
-    scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
     with closing(connect(path)) as db:
         db.execute("BEGIN IMMEDIATE")
-        raw = db.execute("SELECT observation,attempts,next_at,token,lease_until FROM pending WHERE scope=?",
-                         (scope,)).fetchone()
-        old = pending_row(raw) if raw is not None else None
-        if old is not None:
-            require(key(old[0], progress.IDENTITY) == scope)
-        result = record_in_transaction(db, observation, scope, attempt, initial, current,
-                                       delivery_policy, minutes, milestone_percent)
-        if result["state"] in ("recorded", "replayed", "rebased") and result["preview"]["decision"] in ELIGIBLE:
-            if old is None:
-                db.execute("INSERT INTO pending VALUES (?,?,0,?,NULL,NULL)",
-                           (scope, core.encode(observation), current))
-            elif old[0] != observation:
-                db.execute("UPDATE pending SET observation=?,token=NULL,lease_until=NULL WHERE scope=?",
-                           (core.encode(observation), scope))
-            result["pending"] = "exhausted" if old is not None and old[1] == MAX_ATTEMPTS else "queued"
+        result = queue_in_transaction(db, observation, initial, current, delivery_policy, minutes, milestone_percent)
         db.commit()
         return result
 
 
+def queue_batch(path, observations, current, delivery_policy="normal", minutes=policy.DEFAULT_MINUTES,
+                milestone_percent=0):
+    """Atomic authenticated latest-set admission; no state initialization or retirement on omission."""
+    private_file(path)
+    require(isinstance(observations, list) and len(observations) <= MAX_SCOPES)
+    prepared = []
+    seen = set()
+    for observation in observations:
+        initial = progress.evaluate(observation, None, None, None, current, delivery_policy, minutes,
+                                    milestone_percent)
+        scope = key(observation, progress.IDENTITY)
+        require(scope not in seen)
+        seen.add(scope)
+        if initial["decision"] != "stale_observation":
+            prepared.append((observation, initial))
+    if not prepared:
+        return set()
+    allowed = set()
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        for observation, initial in prepared:
+            result = queue_in_transaction(db, observation, initial, current, delivery_policy, minutes, milestone_percent)
+            require(result["state"] != "hold")
+            if result.get("pending") == "queued":
+                allowed.add(observation_digest(observation))
+        db.commit()
+    return allowed
+
+
 def claim(path, current, delivery_policy="normal", minutes=policy.DEFAULT_MINUTES,
-          milestone_percent=0, profile="concise"):
+          milestone_percent=0, profile="concise", *, allowed=None):
     """Persist a bounded attempt before returning a neutral presentation.
 
     No provider call. A future adapter must serialize actual I/O with producer
@@ -388,6 +419,8 @@ def claim(path, current, delivery_policy="normal", minutes=policy.DEFAULT_MINUTE
         for scope, *raw in candidates:
             item, attempts, next_at, _, _ = pending_row(raw)
             require(key(item, progress.IDENTITY) == scope)
+            if allowed is not None and observation_digest(item) not in allowed:
+                continue
             if attempts >= MAX_ATTEMPTS or current < next_at:
                 continue
             attempt = key(item, ATTEMPT_KEYS)
@@ -450,7 +483,8 @@ def accept_in_transaction(db, scope, attempt, observation, current):
 
 
 def dispatch_one(path, send, wall_clock, monotonic_clock, delivery_policy="normal",
-                 minutes=policy.DEFAULT_MINUTES, milestone_percent=0, profile="concise"):
+                 minutes=policy.DEFAULT_MINUTES, milestone_percent=0, profile="concise", *,
+                 allowed=None, still_current=None):
     """Trusted caller only: serialize one provider attempt with state mutations.
 
     The retry claim commits before transport. Reacquire the database write
@@ -464,7 +498,8 @@ def dispatch_one(path, send, wall_clock, monotonic_clock, delivery_policy="norma
     claimed_at = wall_clock()
     claimed_mono = monotonic_clock()
     require(finite(claimed_at) and finite(claimed_mono))
-    claimed = claim(path, claimed_at, delivery_policy, minutes, milestone_percent, profile)
+    claimed = (claim(path, claimed_at, delivery_policy, minutes, milestone_percent, profile)
+               if allowed is None else claim(path, claimed_at, delivery_policy, minutes, milestone_percent, profile, allowed=allowed))
     if claimed is None:
         return "no_ready"
     observation = claimed["observation"]
@@ -479,6 +514,8 @@ def dispatch_one(path, send, wall_clock, monotonic_clock, delivery_policy="norma
         if (item != observation or token != claimed["token"] or attempts != claimed["attempt"]
                 or lease_until != claimed["lease_until"]):
             return "claim_superseded"
+        if still_current is not None and not still_current(observation):
+            return "claim_source_held"
         started = wall_clock()
         started_mono = monotonic_clock()
         require(finite(started) and finite(started_mono))

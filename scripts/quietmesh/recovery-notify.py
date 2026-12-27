@@ -25,6 +25,7 @@ import notification_gotify as gotify
 import notification_journal_audit as journal_audit
 import notification_policy as cadence
 import notification_progress as progress
+import notification_progress_runtime as progress_runtime
 import notification_progress_source as progress_source
 import notification_progress_state as progress_state
 import notification_receipts as receipts
@@ -1113,13 +1114,13 @@ def source_self_test():
 
 def _delivery_cycle(provider: DeliveryProvider, legacy_status_send, profile, policy, minutes,
                     milestone_percent, state_path, sample_path, events_path, wall_clock, monotonic_clock,
-                    *, progress_path=None, ingest=None):
-    """Shared sender lock; optional progress path is rehearsal-only, not a live setting."""
+                    *, progress_path=None, ingest=None, progress_dispatch=None):
+    """Shared sender lock and terminal-first arbitration."""
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
     with sender_lock(state_path):
-        if ingest is not None:
-            ingest()
+        cycle_started = monotonic_clock() if progress_dispatch is not None else None
+        terminal_result = ingest() if ingest is not None else None
         result = core.dispatch_burst(events_path, provider.send, wall_clock, monotonic_clock)
         if result["accepted"]:
             print("Explicit notifications: provider accepted", result["accepted"], "stop:", result["stop"])
@@ -1127,7 +1128,7 @@ def _delivery_cycle(provider: DeliveryProvider, legacy_status_send, profile, pol
         changed = reconcile(state_path, sample_path, wall_clock(), provider.send, profile, policy, minutes,
                             legacy_send=legacy_status_send, milestone_percent=milestone_percent)
         print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
-        if progress_path is None:
+        if progress_path is None and progress_dispatch is None:
             return None
         if changed:
             return "sampled_accepted"
@@ -1139,16 +1140,31 @@ def _delivery_cycle(provider: DeliveryProvider, legacy_status_send, profile, pol
             return "sampled_uninitialized"
         if state["pending"] is not None:
             return "sampled_pending"
+        if progress_dispatch is not None:
+            return progress_dispatch(terminal_result, cycle_started)
         return progress_state.dispatch_one(progress_path, provider.send, wall_clock, monotonic_clock,
                                            policy, minutes, milestone_percent, profile)
 
 
 def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile="concise",
-                   policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
-    """Existing live cycle; never opts into operation-progress dispatch."""
+                   policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0, *, bounded_progress_send=None):
+    """Production progress requires its own owner gate and bounded provider."""
+    callback = None
+    if bounded_progress_send is not None:
+        def callback(result, started):
+            try:
+                outcome = progress_runtime.run(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE,
+                    eligible_progress_pair, result, bounded_progress_send, now, time.monotonic,
+                    started + 40, policy, minutes, milestone_percent, profile)
+                if outcome not in ("dormant", "no_ready"):
+                    print("Trusted progress:", outcome, flush=True)
+                return outcome
+            except Exception as exc:  # noqa: BLE001 - keep existing delivery independent.
+                print("HOLD trusted progress:", safe_failure(exc), flush=True)
+                return "held"
     _delivery_cycle(provider, legacy_status_send, profile, policy, minutes, milestone_percent,
                     STATE, SAMPLE, EVENTS, now, time.monotonic,
-                    ingest=lambda: poll_trusted_source(profile))
+                    ingest=lambda: poll_trusted_source(profile), progress_dispatch=callback)
 
 
 def load_provider_credentials():
@@ -1160,8 +1176,10 @@ def load_provider_credentials():
 def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
-    provider = gotify.GotifyProvider(*load_provider_credentials())
-    delivery_cycle(provider, provider.send_legacy_sample, profile, policy, minutes, milestone_percent)
+    credentials = load_provider_credentials()
+    provider = gotify.GotifyProvider(*credentials)
+    delivery_cycle(provider, provider.send_legacy_sample, profile, policy, minutes, milestone_percent,
+                   bounded_progress_send=gotify.BoundedGotifyProvider(*credentials).send)
 
 
 def bounded_canary(state_path, provider):
@@ -1206,6 +1224,7 @@ def poll_trusted_source(profile):
         result = activation.poll(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE, cutover_snapshot, now(), profile)
         if result["state"] == "active":
             print("Trusted terminal source:", json.dumps(result, sort_keys=True), flush=True)
+        return result
     except Exception as exc:  # noqa: BLE001 - source holds must not suppress existing delivery.
         print("HOLD trusted terminal source; existing delivery continues:", safe_failure(exc), flush=True)
 
@@ -1233,6 +1252,28 @@ def trusted_source_review():
     value = eligible_snapshot(current)
     return {"state": "eligible_contract_review", "candidate": trusted_source.candidate(value, current),
             "activation_authorized": False, "production_cursor_advanced": False, "events_enqueued": 0}
+
+
+def eligible_progress_pair(current):
+    import grp
+    import pwd
+
+    terminal = cutover_snapshot(current)
+    snapshot = trusted_source.read_publication(ELIGIBLE_ROOT, pwd.getpwnam("runner").pw_uid,
+                                               grp.getgrnam("quietmesh-notify").gr_gid, "progress.json")
+    return terminal, snapshot
+
+
+def control_progress(action, expected=None):
+    require_state_mount()
+
+    def verify(mode):
+        subprocess.run(["/usr/sbin/runuser", "-u", "quietmesh-notify", "-g", "quietmesh-notify", "--",
+                        "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), mode],
+                       check=True, timeout=30)
+
+    return progress_runtime.control(ACTIVATION_ROOT, action, eligible_progress_pair, now(),
+                                    verify=verify, expected=expected)
 
 
 def trusted_progress_review():
@@ -1772,6 +1813,20 @@ if __name__ == "__main__":
             print(json.dumps(trusted_source_review(), indent=2))
         elif sys.argv[1:] == ["trusted-progress-review"]:
             print(json.dumps(trusted_progress_review(), indent=2))
+        elif sys.argv[1:] == ["progress-live-self-test"]:
+            progress_runtime.self_test()
+        elif sys.argv[1:] in (["prepare-progress-activation"], ["pause-progress-activation"], ["resume-progress-activation"]):
+            print(json.dumps(control_progress(sys.argv[1].split("-")[0]), indent=2))
+        elif len(sys.argv) == 3 and sys.argv[1] == "activate-progress":
+            print(json.dumps(control_progress("activate", sys.argv[2]), indent=2))
+        elif sys.argv[1:] in (["verify-progress-candidate"], ["verify-progress-paused"]):
+            require_state_mount()
+            with sender_lock(STATE):
+                name = progress_runtime.DRAFT if sys.argv[1].endswith("candidate") else progress_runtime.PAUSED
+                _, cursor, items = progress_runtime.checked_items(
+                    ACTIVATION_ROOT, EVENTS, PROGRESS_STATE, eligible_progress_pair, now(), name=name)
+                print(json.dumps({"state": "verified", "terminal_cursor": cursor,
+                                  "fresh_eligible_scopes": len(items), "delivery_attempted": False}))
         elif sys.argv[1:] == ["activation-self-test"]:
             activation_self_test()
         elif sys.argv[1:] in (["prepare-activation"], ["pause-activation"], ["resume-activation"]):
@@ -1878,7 +1933,8 @@ if __name__ == "__main__":
             print(json.dumps({**report, "settings_source": "loaded_systemd_execstart",
                               "profile": profile, "archive_inventory": archive.inspect(ARCHIVES),
                               "progress_state_inventory": progress_inventory,
-                              "progress_dispatch_readiness": progress_state.dispatch_readiness(progress_inventory),
+                              "progress_dispatch_readiness": progress_runtime.inventory(
+                                  ACTIVATION_ROOT, EVENTS, PROGRESS_STATE, eligible_progress_pair, now()),
                               "progress_archive_inventory": archive.inspect(PROGRESS_ARCHIVES, "progress"),
                               "trusted_source_activation": activation.inventory(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE),
                               "pair_archive_inventory": archive.inspect(PAIR_ARCHIVES, "pair")}, indent=2))
@@ -1907,6 +1963,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary", "paired-integration-self-test", "trusted-source-review", "pair-archive-export", "pair-archive-verify", "activation-self-test", "prepare-activation", "activate-trusted-source", "pause-activation", "resume-activation", "initialize-pending", "verify-paused", "trusted-progress-review") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary", "paired-integration-self-test", "trusted-source-review", "pair-archive-export", "pair-archive-verify", "activation-self-test", "prepare-activation", "activate-trusted-source", "pause-activation", "resume-activation", "initialize-pending", "verify-paused", "trusted-progress-review", "progress-live-self-test", "prepare-progress-activation", "activate-progress", "pause-progress-activation", "resume-progress-activation", "verify-progress-candidate", "verify-progress-paused") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
