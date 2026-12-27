@@ -23,6 +23,7 @@ import notification_core as core
 import notification_gotify as gotify
 import notification_journal_audit as journal_audit
 import notification_policy as cadence
+import notification_progress as progress
 import notification_receipts as receipts
 import notification_source as sources
 from notification_provider import DeliveryProvider, Presentation, validate_presentation
@@ -1356,6 +1357,13 @@ if __name__ == "__main__":
             require_state_mount()
             previous = read_shadow_checkpoint(SHADOW)
             print(json.dumps(asyncio.run(query_terminal_journal(previous, cutover=True)), indent=2))
+        elif sys.argv[1:] == ["progress-self-test"]:
+            progress.self_test()
+        elif len(sys.argv) in (2, 3) and sys.argv[1] == "preview-progress":
+            profile = sys.argv[2] if len(sys.argv) == 3 else "concise"
+            request = progress.load_request(sys.stdin.buffer.read(progress.MAX_REQUEST_BYTES + 1))
+            report = progress.evaluate(**request, current=now())
+            print(json.dumps({"preview": report, "presentation": progress.render_preview(report, profile)}, indent=2))
         elif sys.argv[1:] == ["integration-self-test"]:
             integration_self_test()
         elif sys.argv[1:] == ["journal-self-test"]:
@@ -1454,6 +1462,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "journal-cutover-review", "integration-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
