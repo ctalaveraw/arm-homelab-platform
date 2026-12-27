@@ -93,7 +93,7 @@ restore the evidence directory variable to the printed path and run:
     python3 /usr/local/libexec/notification_operational_evidence.py \
       boot-verify "$evidence/before.json" "$evidence/after.json"
 
-The comparison checks different boot IDs, same controller/authorization,
+The comparison checks different boot IDs, same controller/state mount UUID/authorization,
 nonregressing exact source prefix and cursor, retained events, unchanged
 accepted settlements, fences and retirement records, nonregressing
 progress baselines and unchanged accepted baselines for fenced scopes.
@@ -105,4 +105,6 @@ messages or credentials. They are operator-controlled evidence, not
 signed remote attestations. Do not upload them into Git. A passing
 comparison is boot continuity evidence, not proof of exactly-once phone
 delivery or absence of all behavior between checkpoints. Preserve the
-phone witness and review ordinary delivery separately.
+phone witness and review ordinary delivery separately. The parent offline
+boot verifier additionally binds the genuine receipt and owner phone witness;
+this live continuity capture is complementary and is not its input format.

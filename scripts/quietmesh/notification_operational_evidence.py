@@ -100,6 +100,7 @@ def expected_units():
 
 def current_checkpoint(module):
     module.require_state_mount()
+    state_uuid = backup.mount_uuid(Path("/srv/storage/state"))
     units = unit_health()
     with module.sender_lock(module.STATE):
         observed = []
@@ -119,7 +120,8 @@ def current_checkpoint(module):
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         require(re.fullmatch(r"[0-9a-f-]{36}", boot), "boot_identity")
         return {"schema": SCHEMA, "host": os.uname().nodename.split(".")[0], "boot_id": boot,
-                "captured_at": instant, "units": units, "authorization_sha256": digest(approval),
+                "captured_at": instant, "state_mount_uuid": state_uuid, "units": units,
+                "authorization_sha256": digest(approval),
                 "source": terminal["source"], "stream": terminal["stream"], "terminal_cursor": cursor,
                 "row_digests": [digest(row) for row in terminal["rows"]],
                 "fresh_eligible_scopes": len(items), "data": data, "delivery_attempted": False}
@@ -132,6 +134,7 @@ def compare(before, after):
     for value in (before, after):
         require(value["data"]["sources"][value["source"]][0] == value["stream"]
                 and value["data"]["sources"][value["source"]][3] == value["terminal_cursor"], "cursor_binding")
+    require(before["state_mount_uuid"] == after["state_mount_uuid"], "state_mount_changed")
     require(before["authorization_sha256"] == after["authorization_sha256"], "authorization_changed")
     require((before["source"], before["stream"]) == (after["source"], after["stream"]), "source_identity_changed")
     require(len(before["row_digests"]) == before["terminal_cursor"]

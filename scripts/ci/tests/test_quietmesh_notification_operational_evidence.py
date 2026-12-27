@@ -13,7 +13,7 @@ import notification_operational_evidence as ops
 
 def checkpoint():
     return {"schema": ops.SCHEMA, "host": "home-phy-srv-deb-gitops-controller-01", "boot_id": "old",
-            "captured_at": 1, "authorization_sha256": "auth", "source": "fixture", "stream": "stream",
+            "captured_at": 1, "state_mount_uuid": "fixture-uuid", "authorization_sha256": "auth", "source": "fixture", "stream": "stream",
             "terminal_cursor": 1, "row_digests": ["row1"], "units": ops.expected_units(),
             "data": {"events": {"event1": ["digest", "accepted", 1, 1]},
                      "sources": {"fixture": ["stream", 0, "cutoff", 1, 0, "last"]},
@@ -38,6 +38,7 @@ class OperationalEvidenceTests(unittest.TestCase):
         for change in (
             lambda x: x.update(boot_id="old"),
             lambda x: x.update(authorization_sha256="different"),
+            lambda x: x.update(state_mount_uuid="different"),
             lambda x: x.update(row_digests=["different"]),
             lambda x: x["data"]["events"].clear(),
             lambda x: x["data"]["events"]["event1"].__setitem__(3, 2),
