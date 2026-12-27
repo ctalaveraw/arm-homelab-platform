@@ -13,7 +13,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from itertools import islice
 from pathlib import Path
 
@@ -24,6 +24,7 @@ import notification_source as sources
 
 SCHEMA = "quietmesh.notification.ledger-archive.v1"
 PROGRESS_SCHEMA = "quietmesh.notification.progress-archive.v1"
+PAIR_SCHEMA = "quietmesh.notification.paired-archive.v1"
 MAX_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVES = 4
 MAX_SECONDS = 20
@@ -303,9 +304,144 @@ def verify_bundle(bundle, rehearse, schema, kind, projection):
             "production_restore": False, "pruned": False}
 
 
+def paired_links(ledger, progress_db):
+    """Validate every explicitly marked terminal event against its exact durable fence."""
+    count = 0
+    for (raw,) in ledger.execute("SELECT event FROM events"):
+        fence = sources.event_fence(core.load_event(raw.encode("utf-8")))
+        if fence is None:
+            continue
+        require(progress_db is not None)
+        stored = progress_db.execute("SELECT receipt FROM fences WHERE attempt_key=?",
+                                     (progress_state.key(fence, progress_state.ATTEMPT_KEYS),)).fetchone()
+        require(stored == (core.encode(fence),))
+        count += 1
+    return count
+
+
+def pair_manifest(bundle):
+    event_path, progress_path = bundle / "ledger.sqlite3", bundle / "progress.sqlite3"
+    with ExitStack() as stack:
+        ledger = stack.enter_context(closing(open_readonly(event_path)))
+        ledger.execute("BEGIN")
+        event_state = logical_projection(ledger)
+        progress_db = None
+        if progress_path.exists() or progress_path.is_symlink():
+            progress_db = stack.enter_context(closing(open_readonly(progress_path)))
+            progress_db.execute("BEGIN")
+            progress_data = {**progress_projection(progress_db), "bytes": progress_path.stat().st_size,
+                             "file_sha256": file_digest(progress_path)}
+        else:
+            # Before activation a missing progress ledger is expected, not an
+            # empty initialized database or permission to restore over it.
+            require(event_state["source_count"] == 0)
+            progress_data = None
+        return {"schema": PAIR_SCHEMA, "ledger": {**event_state, "bytes": event_path.stat().st_size,
+                                                  "file_sha256": file_digest(event_path)},
+                "progress": progress_data, "progress_state": "present" if progress_db else "not_initialized",
+                "paired_terminal_events": paired_links(ledger, progress_db)}
+
+
+def export_pair(events, progress_path, root):
+    """One coordinated private checkpoint; caller holds the shared sender lock.
+
+    Reserve both rollback-journal DBs before separate read-only backup handles
+    copy them. An absent progress DB is represented explicitly and never created.
+    """
+    require(events.resolve() == events and progress_path.resolve() == progress_path
+            and events.parent == progress_path.parent and events != progress_path)
+    private_path(events)
+    present = progress_path.exists() or progress_path.is_symlink()
+    if present:
+        private_path(progress_path)
+        require(events.stat().st_dev == progress_path.stat().st_dev)
+    root.mkdir(mode=0o700, exist_ok=True)
+    private_path(root, directory=True)
+    require(len(list(islice(root.iterdir(), MAX_ARCHIVES))) < MAX_ARCHIVES)
+    with closing(sqlite3.connect(events, timeout=5)) as guard, ExitStack() as stack:
+        require(guard.execute("PRAGMA main.journal_mode").fetchone()[0] == "delete")
+        if present:
+            guard.execute("ATTACH DATABASE ? AS progress", (str(progress_path),))
+            require(guard.execute("PRAGMA progress.journal_mode").fetchone()[0] == "delete")
+        guard.execute("BEGIN IMMEDIATE")
+        ledger = stack.enter_context(closing(open_readonly(events)))
+        ledger.execute("BEGIN")
+        before = logical_projection(ledger)
+        prog = None
+        if present:
+            prog = stack.enter_context(closing(open_readonly(progress_path)))
+            prog.execute("BEGIN")
+            progress_before = progress_projection(prog)
+        else:
+            require(before["source_count"] == 0)
+            progress_before = None
+        links = paired_links(ledger, prog)
+        size = bounded_size(ledger) + (bounded_size(prog) if prog is not None else 0)
+        require(shutil.disk_usage(root).free >= size + 16 * 1024 * 1024)
+        bundle = Path(tempfile.mkdtemp(prefix="pair-", dir=root))
+        try:
+            deadline = time.monotonic() + MAX_SECONDS
+            copy_db(ledger, bundle / "ledger.sqlite3", deadline)
+            if prog is not None:
+                copy_db(prog, bundle / "progress.sqlite3", deadline)
+            require(present == (progress_path.exists() or progress_path.is_symlink()))
+            manifest = pair_manifest(bundle)
+            for key, value in before.items():
+                require(manifest["ledger"][key] == value)
+            if progress_before is not None:
+                require(all(manifest["progress"][key] == value for key, value in progress_before.items()))
+            require(manifest["paired_terminal_events"] == links)
+            fd = os.open(bundle / "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(core.encode(manifest) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            fsync_dir(bundle)
+            fsync_dir(root)
+        except BaseException:
+            shutil.rmtree(bundle)
+            raise
+    return {"archive": bundle.name, **manifest, "production_restore": False, "pruned": False}
+
+
+def verify_pair(bundle, rehearse=False):
+    """Verify both file/projection hashes together; restore only to disposable files."""
+    private_path(bundle, directory=True)
+    entries = {p.name for p in islice(bundle.iterdir(), 4)}
+    require(entries in ({"ledger.sqlite3", "manifest.json"},
+                        {"ledger.sqlite3", "progress.sqlite3", "manifest.json"}))
+    manifest_path = bundle / "manifest.json"
+    private_path(manifest_path)
+    require(manifest_path.stat().st_size <= 4096)
+    manifest = pair_manifest(bundle)
+    require(manifest_path.read_text(encoding="utf-8") == core.encode(manifest) + "\n")
+    if rehearse:
+        total = manifest["ledger"]["bytes"] + (manifest["progress"]["bytes"] if manifest["progress"] else 0)
+        require(shutil.disk_usage(bundle.parent).free >= total + 16 * 1024 * 1024)
+        with tempfile.TemporaryDirectory(prefix="pair-restore-", dir=bundle.parent) as scratch:
+            root = Path(scratch)
+            deadline = time.monotonic() + MAX_SECONDS
+            for name in ("ledger.sqlite3", "progress.sqlite3"):
+                if name in entries:
+                    with closing(open_readonly(bundle / name)) as source:
+                        copy_db(source, root / name, deadline)
+            restored = pair_manifest(root)
+            # SQLite backup may change physical page metadata; exact logical
+            # content and the link/absence posture must be identical.
+            for name in ("ledger", "progress"):
+                if manifest[name] is None:
+                    require(restored[name] is None)
+                else:
+                    require(restored[name]["logical_sha256"] == manifest[name]["logical_sha256"])
+            require(restored["paired_terminal_events"] == manifest["paired_terminal_events"]
+                    and restored["progress_state"] == manifest["progress_state"])
+    return {"archive": bundle.name, **manifest, "restore_rehearsed": rehearse,
+            "production_restore": False, "pruned": False}
+
+
 def inspect(root, kind="ledger"):
     """Read-only archive presence, not content validation or backup availability."""
-    require(kind in ("ledger", "progress"))
+    require(kind in ("ledger", "progress", "pair"))
     result = {"state": "not_initialized", "capacity": MAX_ARCHIVES, "complete_candidates": 0,
               "other_entries": 0, "content_verified": False}
     try:
@@ -322,8 +458,16 @@ def inspect(root, kind="ledger"):
             try:
                 private_path(entry, directory=True)
                 require(re.fullmatch(kind + r"-[a-z0-9_]{8}", entry.name))
-                require({p.name for p in islice(entry.iterdir(), 3)} == {kind + ".sqlite3", "manifest.json"})
-                private_path(entry / (kind + ".sqlite3"))
+                names = {p.name for p in islice(entry.iterdir(), 4)}
+                if kind == "pair":
+                    require(names in ({"ledger.sqlite3", "manifest.json"},
+                                      {"ledger.sqlite3", "progress.sqlite3", "manifest.json"}))
+                    private_path(entry / "ledger.sqlite3")
+                    if "progress.sqlite3" in names:
+                        private_path(entry / "progress.sqlite3")
+                else:
+                    require(names == {kind + ".sqlite3", "manifest.json"})
+                    private_path(entry / (kind + ".sqlite3"))
                 private_path(entry / "manifest.json")
                 result["complete_candidates"] += 1
             except (OSError, ValueError):

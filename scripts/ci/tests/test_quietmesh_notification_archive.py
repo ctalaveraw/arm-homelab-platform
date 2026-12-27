@@ -171,3 +171,71 @@ class ProgressArchiveTests(unittest.TestCase):
         self.assertTrue(archive.verify_progress(self.archives / saved["archive"], rehearse=True)["restore_rehearsed"])
         self.assertEqual(legacy.read_bytes(), before)
         self.assertEqual(self.state.inspect(legacy)["state"], "legacy")
+
+
+class PairedArchiveTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.events, self.progress, self.state, self.archives = (
+            self.root / name for name in ("events", "progress", "state", "archives"))
+        core.enqueue(self.events, notify.test_event(NOW), NOW)
+        self.events.chmod(0o600)
+
+    def paired(self):
+        sources.activate(self.events, SOURCE, STREAM, 0, stamp(NOW), NOW)
+        rec = notify.receipt_test_batch(NOW)["receipts"][0]
+        fence = {name: rec[name] for name in ("source", "operation_id", "correlation_id", "receipt_id", "occurred_at")}
+        fence.update(attempt=1, outcome="completed")
+        notify.admit_terminal_page(self.state, self.events, self.progress, page(0, [live(1, rec)]), [fence], NOW)
+
+    def export(self):
+        with notify.sender_lock(self.state):
+            return archive.export_pair(self.events, self.progress, self.archives)
+
+    def test_absent_progress_preserved_without_initializing_source(self):
+        before = self.events.read_bytes()
+        saved = self.export()
+        self.assertIsNone(saved["progress"])
+        self.assertEqual(saved["progress_state"], "not_initialized")
+        self.assertFalse(self.progress.exists())
+        self.assertTrue(archive.verify_pair(self.archives / saved["archive"], rehearse=True)["restore_rehearsed"])
+        self.assertEqual(self.events.read_bytes(), before)
+        self.assertEqual(archive.inspect(self.archives, "pair")["complete_candidates"], 1)
+
+    def test_exact_pair_and_disposable_restore(self):
+        self.paired()
+        before = self.events.read_bytes(), self.progress.read_bytes()
+        saved = self.export()
+        self.assertEqual(saved["paired_terminal_events"], 1)
+        self.assertTrue(archive.verify_pair(self.archives / saved["archive"], rehearse=True)["restore_rehearsed"])
+        self.assertEqual((self.events.read_bytes(), self.progress.read_bytes()), before)
+
+    def test_missing_link_and_missing_progress_hold(self):
+        self.paired()
+        with closing(sqlite3.connect(self.progress)) as db:
+            db.execute("DELETE FROM fences")
+            db.commit()
+        with self.assertRaises(ValueError):
+            self.export()
+        self.progress.unlink()
+        with self.assertRaises(ValueError):
+            self.export()
+
+    def test_tampered_progress_and_wrong_manifest_hold(self):
+        self.paired()
+        saved = self.export()
+        bundle = self.archives / saved["archive"]
+        with closing(sqlite3.connect(bundle / "progress.sqlite3")) as db:
+            db.execute("DELETE FROM fences")
+            db.commit()
+        with self.assertRaises(ValueError):
+            archive.verify_pair(bundle, rehearse=True)
+
+    def test_refuses_wal(self):
+        self.paired()
+        with closing(sqlite3.connect(self.progress)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        with self.assertRaises(ValueError):
+            self.export()

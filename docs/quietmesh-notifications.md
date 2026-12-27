@@ -1202,3 +1202,93 @@ sudo bash scripts/quietmesh/notify-accept.sh --test-bounded-provider
 This latter command checks the sealed program and static loaded unit before
 starting it. The original sender and both timers are unchanged; source
 activation and real operation-progress dispatch remain disabled.
+
+### Coordinated paired archive and eligible producer contract
+
+A manual paired archive captures the event/cursor ledger and progress
+ledger in one private bundle with a single canonical manifest. The shared
+sender lock and SQLite rollback-journal write reservations on both adjacent
+databases prevent writes while read-only backup handles copy and verify them.
+Both physical file hashes, logical projections, and the explicit terminal
+event-to-attempt-fence joins are checked. An absent progress database before
+source activation is recorded as `not_initialized`, not created or treated as
+a verified empty production database. A source cursor with absent progress
+state is a hold. Future activation must initialize the progress ledger first.
+An explicitly marked paired event missing its fence is a hold; independent
+older (unmarked) events and fences are not assumed to be paired. Existing v1
+individual archive formats remain readable.
+
+A restore rehearsal copies both components to disposable adjacent paths and
+rechecks logical hashes, terminal joins and absence semantics. No production
+state is replaced, no automatic pruning, credential export, or off-mount
+copy occurs. The archive remains on the state filesystem and contains private
+event/evidence data; move a verified bundle to an approved private independent
+backup target before relying on it for filesystem-loss recovery. Pair restore
+authorization and quiescence/reconciliation of external provider acceptances
+remain separate gates. Do not restore a lone component of an activated pair.
+
+Operator checks, after owner-reviewed deployment:
+
+```sh
+sudo bash scripts/quietmesh/notify-accept.sh --test-paired
+# Explicit production-state backup plus disposable restore; no delivery:
+sudo bash scripts/quietmesh/notify-accept.sh --backup-paired
+```
+
+### Parent handoff: separate authenticated eligible snapshot (proposed v1)
+
+The parent owns the producer and its authorization. Existing
+`quietmesh.terminal-snapshot.v1` and `terminal_journal` are read-only and
+delivery-ineligible; neither the native origin label, aggregate success nor
+a digest alone authenticates a deliverable event.
+
+The consumer implements a separate local, application-neutral
+`quietmesh.notification.eligible-snapshot.v1` contract, pending parent review
+and explicit provision. For the recovery producer the proposed fixed path is
+`/var/lib/quietmesh-notification-source`: root-owned non-writable-by-others
+directory, root-owned mode 0444 `stream-id` (32 lowercase hex plus newline),
+runner-owned, quietmesh-notify group, mode 2750 `public` directory, and
+`public/eligible.json` mode 0640, same producer/group, regular single-link
+file, atomically published. Parent must separately validate its trusted
+ancestry/ACLs, producer policy, and local identity. No new ACL, path, producer,
+service or permissions are provisioned by this notification PR.
+
+The snapshot has exact fields `schema`, `source` (proposed
+`quietmesh.recovery-terminal`), `stream`, `published_at`, and `rows` (maximum
+512, 2 MiB total canonical compact sorted UTF-8 JSON plus newline, no duplicate
+keys). Each row is exactly `{"row": <notification_source v1 row>, "fence":
+<exact progress fence or null>}`. All cursors are contiguous starting at 1.
+Native eligible rows use the existing normalized receipt contract and
+source identical to the stream source. Historical/synthetic excluded rows
+remain explicitly ineligible; unknown native eligibility holds. Each actual
+terminal completed/failed projection must include a matching fence with
+source, operation_id, correlation_id, exact attempt, receipt_id, outcome,
+occurred_at. Held/uncertain/action rows must use null fence. IDs immutable,
+distinct across stream, no duplicate terminal attempt. Progress producer
+must use the same operation/correlation/attempt identity; routine sampling
+cannot establish it. The producer supplies stable event/observation/emission
+times and independently checked evidence, not inferred from the audit view.
+Heartbeat publication must be current within 300 seconds, without modifying
+any existing row; append-only, no truncation/replacement or silent rotation.
+
+Review reads only this fixed path under sender identity and reports an exact
+candidate initial cursor, prefix hash and cutoff timestamp with
+`activation_authorized=false`. The dormant consumer requires separately
+authenticated owner approval and explicit existing cursor initialization;
+no production activation CLI is provided. Start after the entire approved
+head, skip events occurring before the fixed cutoff even if published later,
+and bind the complete prior and next prefixes into the durable last-page
+digest. A later change to any earlier row, shrink, replacement stream, stale
+publication or mismatched approved cutoff holds. Terminal event, cursor and
+attempt fence commit together; no schema migration. The producer must
+publish new verified receipts, not republish historical recovery as live.
+Only the proposed consumer contract and disposable integration are shipped;
+actual production polling, activation authority and a native terminal phone
+receipt remain explicit subsequent gates.
+
+```sh
+sudo bash scripts/quietmesh/notify-accept.sh --review-trusted-source
+```
+
+Normal result before producer provision is `not_provisioned`; this is not a
+failure of Gotify or a request to change the legacy audit eligibility flag.
