@@ -452,6 +452,16 @@ def capture_worker(path):
     require(fingerprint(approval) == path.name.removeprefix("capture-"), "capture run identity")
     with (BASE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A durable one-shot launch latch prevents restarting a partially
+        # completed capture after controller failure or manual systemd retry.
+        # Existing P0 runs may lack the latch: reject any prior event or receipt.
+        require(not any((path / name).exists() or (path / name).is_symlink()
+                        for name in ("worker-started", "events.jsonl", "complete"))
+                and not any((path / (r["work_id"] + suffix)).exists()
+                            or (path / (r["work_id"] + suffix)).is_symlink()
+                            for r in rows for suffix in (".json", ".hold.json")),
+                "capture worker already started; reconcile receipts, do not replay")
+        write(path / "worker-started", b"started\n")
         try:
             remote(path, "pbs", capture_command(approval, "install-fence"))
             for row in rows:
