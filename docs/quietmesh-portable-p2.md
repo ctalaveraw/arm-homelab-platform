@@ -17,3 +17,10 @@ ARM64 controller or local LLM client acceptance is implied. Keep separate
 release gates for real target measurements, independent provider identity,
 actual boot persistence and storage maintenance clearance. Do not use this
 helper on the active PVE/PBS recovery hosts.
+
+The expanded legacy wave adds an explicit fixture suite for all 60 new
+Linux primitives and four USB ADB reads, scope denials, route inventory
+and versioned bundle verification. The helper runs that suite when
+present; earlier P2 commits explicitly report its absence rather than
+claiming acceptance. Choose the merged legacy-wave commit to exercise it.
+No live device or service is contacted by the tests.
