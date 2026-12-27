@@ -144,3 +144,7 @@ by these source checks.
 See [operational closeout](runbooks/quietmesh-notification-operational-closeout.md)
 for the independent backup, genuine phone/progress/fence and boot gates.
 Nothing here grants deployment or maintenance permission.
+
+The dormant [route authority and sender integration library](quietmesh-notification-route-authority.md)
+adds private generation persistence and reuse of the existing sender lock.
+It still does not install or activate a provider selector.
