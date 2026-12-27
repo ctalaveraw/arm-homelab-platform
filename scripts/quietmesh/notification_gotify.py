@@ -8,11 +8,17 @@ import ipaddress
 import json
 import re
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
-from notification_provider import Presentation
+# The bounded worker is launched in isolated mode, like the controller sender.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from notification_provider import Presentation, validate_presentation  # noqa: E402
 
 PRIORITIES = {"debug": 1, "info": 4, "warning": 6, "error": 8, "critical": 10}
 
@@ -101,3 +107,60 @@ class GotifyProvider:
     def send_legacy_sample(self, wire_payload) -> None:
         """Compatibility only: preserve the exact already-persisted wire payload."""
         deliver(self._origin, self._token, wire_payload)
+
+
+# Leave five seconds of margin inside the progress dispatch minimum window.
+WORKER_TIMEOUT_SECONDS = 15
+MAX_WORKER_BYTES = 256 * 1024
+
+
+class ProviderOutcomeUnknown(ValueError):
+    """Worker failure does not establish whether Gotify accepted the request."""
+
+
+def _run_worker(command, encoded, timeout):
+    """One process, one attempt; subprocess.run kills and reaps on timeout."""
+    try:
+        result = subprocess.run(command, input=encoded, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ProviderOutcomeUnknown("Gotify worker outcome unknown") from None
+    if result.returncode != 0:
+        raise ProviderOutcomeUnknown("Gotify worker outcome unknown")
+
+
+class BoundedGotifyProvider:
+    """Dormant progress adapter with an overall worker timeout, no retries."""
+
+    def __init__(self, origin, token):
+        self._origin = origin
+        self._token = validate_token(token)
+
+    def send(self, presentation: Presentation) -> None:
+        envelope = {"origin": self._origin, "token": self._token,
+                    "presentation": validate_presentation(presentation)}
+        encoded = json.dumps(envelope, ensure_ascii=True).encode("ascii")
+        if len(encoded) > MAX_WORKER_BYTES:
+            raise ValueError("oversized Gotify worker request")
+        _run_worker([sys.executable, "-IB", str(Path(__file__).resolve()), "--bounded-worker"],
+                    encoded, WORKER_TIMEOUT_SECONDS)
+
+
+def _worker():
+    """No persistence or diagnostics; secrets are passed only over stdin."""
+    try:
+        encoded = sys.stdin.buffer.read(MAX_WORKER_BYTES + 1)
+        if len(encoded) > MAX_WORKER_BYTES:
+            return 1
+        request = json.loads(encoded)
+        if not isinstance(request, dict) or set(request) != {"origin", "token", "presentation"}:
+            return 1
+        deliver(request["origin"], request["token"],
+                payload(validate_presentation(request["presentation"])))
+    except Exception:  # noqa: BLE001 - do not emit credential-bearing exceptions.
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_worker() if sys.argv[1:] == ["--bounded-worker"] else 1)

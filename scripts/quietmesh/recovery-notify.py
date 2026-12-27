@@ -1101,19 +1101,41 @@ def source_self_test():
 
 
 
-def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile="concise",
-                   policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
-    """Drain a bounded urgent burst first; both new paths share the provider."""
+def _delivery_cycle(provider: DeliveryProvider, legacy_status_send, profile, policy, minutes,
+                    milestone_percent, state_path, sample_path, events_path, wall_clock, monotonic_clock,
+                    *, progress_path=None):
+    """Shared sender lock; optional progress path is rehearsal-only, not a live setting."""
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
-    with sender_lock(STATE):
-        result = core.dispatch_burst(EVENTS, provider.send, now, time.monotonic)
+    with sender_lock(state_path):
+        result = core.dispatch_burst(events_path, provider.send, wall_clock, monotonic_clock)
         if result["accepted"]:
             print("Explicit notifications: provider accepted", result["accepted"], "stop:", result["stop"])
-            return
-        changed = reconcile(STATE, SAMPLE, now(), provider.send, profile, policy, minutes,
+            return "explicit_accepted"
+        changed = reconcile(state_path, sample_path, wall_clock(), provider.send, profile, policy, minutes,
                             legacy_send=legacy_status_send, milestone_percent=milestone_percent)
         print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
+        if progress_path is None:
+            return None
+        if changed:
+            return "sampled_accepted"
+        if result["stop"] != "empty" or core.inspect(events_path)["pending"]:
+            return "explicit_pending"
+        try:
+            state = read_json(state_path)
+        except FileNotFoundError:
+            return "sampled_uninitialized"
+        if state["pending"] is not None:
+            return "sampled_pending"
+        return progress_state.dispatch_one(progress_path, provider.send, wall_clock, monotonic_clock,
+                                           policy, minutes, milestone_percent, profile)
+
+
+def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile="concise",
+                   policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
+    """Existing live cycle; never opts into operation-progress dispatch."""
+    _delivery_cycle(provider, legacy_status_send, profile, policy, minutes, milestone_percent,
+                    STATE, SAMPLE, EVENTS, now, time.monotonic)
 
 
 def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
@@ -1405,11 +1427,40 @@ def progress_state_self_test():
         if (progress_state.dispatch_one(path, sent.append, lambda: current + 121, lambda: 100) != "accepted"
                 or len(sent) != 2 or sent[0] != sent[1]):
             raise ValueError("progress serialized provider fixture failed")
+        # Rehearse the exact controller sender arbitration using only disposable files.
+        sample_path, state_path, events_path = (Path(directory) / name for name in
+                                               ("sample-status", "sender-status", "sender-events"))
+        arbitration_sample = dict(second, operation_id="copy-four")
+        progress_state.queue(path, arbitration_sample, current + 121)
+        write_json(sample_path, unavailable_sample(current + 121), 0o640)
+        provider = type("FixtureProvider", (), {"send": lambda self, item: sent.append(item)})()
+        def cycle():
+            return _delivery_cycle(provider, None, "concise", "normal", 15, 0,
+                                   state_path, sample_path, events_path,
+                                   lambda: current + 121, lambda: 100, progress_path=path)
+        core.enqueue(events_path, test_event(current + 121), current + 121)
+        if cycle() != "explicit_accepted" or cycle() != "sampled_accepted" or cycle() != "accepted":
+            raise ValueError("shared sender arbitration fixture failed")
+        with sender_lock(state_path):
+            try:
+                cycle()
+            except SenderBusy:
+                pass
+            else:
+                raise ValueError("shared sender lock fixture failed")
+        try:
+            # Invalid scheme rejects before network access, in a real isolated child.
+            gotify.BoundedGotifyProvider("file:///invalid", "synthetic-only").send(
+                {"title": "Fixture", "body": "Fixture", "severity": "info"})
+        except gotify.ProviderOutcomeUnknown:
+            pass
+        else:
+            raise ValueError("bounded worker rejection fixture failed")
         readiness = progress_state.dispatch_readiness(progress_state.inspect(path))
         if readiness["live_dispatch_enabled"] or readiness["activation_authorized"]:
             raise ValueError("progress activation readiness fixture failed")
 
-    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing, retry, retirement, archive restore and serialized mock dispatch; no production delivery attempted")
+    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing, retry, retirement, archive restore, serialized mock dispatch, shared sender arbitration and isolated worker rejection; no production delivery attempted")
 
 
 def readiness_self_test():

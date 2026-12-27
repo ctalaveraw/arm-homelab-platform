@@ -1122,3 +1122,33 @@ trusted producer projection, exact cutoff and owner activation are required.
 The existing `--test-progress-state` fixture now uses an in-memory mock
 provider to rehearse ambiguous acceptance/backoff and exact settlement, with
 no network or production delivery.
+
+### Bounded provider and shared scheduler rehearsal
+
+The dormant `BoundedGotifyProvider` invokes the existing validated Gotify
+transport through one isolated Python worker. The fixed command contains no
+application token, URL or message; the bounded JSON envelope is sent over
+stdin, stdout/stderr are discarded, and no worker state is persisted. A
+15-second subprocess timeout kills and reaps the direct worker; the existing
+local route probe and HTTP timeout are retained. This bounds ordinary network
+and DNS delays, not pathological OS process creation/termination delays or
+provider-side processing after the request. Any timeout, worker failure or
+nonzero exit means outcome unknown, never acceptance; the existing durable
+attempt budget decides retry. There is no internal retry. The local route
+probe is itself separately time-limited and performs no provider writes.
+
+The same controller sender lock now covers the optional rehearsal path.
+Explicit urgent delivery takes precedence, followed by sampled status; only
+an idle cycle may attempt one progress delivery. An unresolved pending
+explicit event (including backoff) or pending sampled status defers progress.
+Exhausted terminal events remain visible but do not indefinitely block all
+progress. New admissions can race the idle check; this is local sender
+serialization, not atomic cross-ledger admission or provider ordering. A
+trusted producer integration must coordinate terminal fences with admission
+before live activation. Existing scheduled delivery uses the original
+provider and never supplies a progress path, so no production behavior,
+credential, timer, cursor, schema or restore setting changes. The offline
+controller fixture exercises real shared lock contention and an isolated
+worker rejection before network; hosted tests also exercise subprocess
+timeout, redaction, payload mapping and scheduling gates. No real bounded
+provider acceptance or device receipt is claimed.
