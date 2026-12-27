@@ -12,10 +12,15 @@
     - name: Require deliberate local target and explicit filesystem UUID when configuring backup
       ansible.builtin.assert:
         that:
-          - (quietmesh_notify_backup_mount | default('')) is match('^/(mnt|srv/backup)/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
+          - >-
+            (quietmesh_notify_backup_mount | default(''))
+            is match('^/(mnt|srv/backup)/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
           - "'..' not in (quietmesh_notify_backup_mount | default('')).split('/')"
           - (quietmesh_notify_backup_uuid | default('')) is match('^[A-Za-z0-9-]{4,64}$')
-      when: (quietmesh_notify_backup_mount is defined) or (quietmesh_notify_backup_uuid is defined) or (quietmesh_notify_backup_activate | default(false) | bool)
+      when: >-
+        (quietmesh_notify_backup_mount is defined) or
+        (quietmesh_notify_backup_uuid is defined) or
+        (quietmesh_notify_backup_activate | default(false) | bool)
     - name: Install independent backup and receipt audit helper
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../../scripts/quietmesh/notification_recovery_backup.py"

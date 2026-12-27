@@ -15,7 +15,9 @@ identity to a private operator directory, then generate a transport checksum.
     umask 077
     archive=pair-iqri8lbt
     copydir=$(mktemp -d "$HOME/quietmesh-notify-copy.XXXXXX")
-    sudo -u quietmesh-notify /usr/bin/tar -C /srv/storage/state/services/quietmesh-notify/sender/pair-archives -cf - "$archive" > "$copydir/$archive.tar" &&
+    sudo -u quietmesh-notify /usr/bin/tar \
+      -C /srv/storage/state/services/quietmesh-notify/sender/pair-archives \
+      -cf - "$archive" > "$copydir/$archive.tar" &&
       (cd "$copydir" && sha256sum "$archive.tar" > SHA256SUMS) &&
       printf '%s\n' "$copydir"
 
@@ -26,7 +28,9 @@ preferably encrypted local disk independent of the controller.
     umask 077
     dest=$(mktemp -d "$HOME/quietmesh-notify.XXXXXX")
     remote=/home/runner/quietmesh-notify-copy.REPLACE
-    scp -o StrictHostKeyChecking=yes "runner@10.0.0.50:$remote/pair-iqri8lbt.tar" "runner@10.0.0.50:$remote/SHA256SUMS" "$dest/"
+    scp -o StrictHostKeyChecking=yes \
+      "runner@10.0.0.50:$remote/pair-iqri8lbt.tar" \
+      "runner@10.0.0.50:$remote/SHA256SUMS" "$dest/"
     cd "$dest" && sha256sum -c SHA256SUMS
     tar -xf pair-iqri8lbt.tar --no-same-owner --no-same-permissions
     sha256sum pair-iqri8lbt/{ledger,progress}.sqlite3
