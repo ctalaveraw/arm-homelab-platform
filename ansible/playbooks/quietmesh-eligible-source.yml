@@ -96,32 +96,3 @@
         name: quietmesh-eligible-source.timer
         state: started
         enabled: true
-    - name: Install independent trusted cursor consumer and owner cutover
-      ansible.builtin.copy:
-        src: "{{ playbook_dir | dirname | dirname }}/scripts/quietmesh/{{ item.src }}"
-        dest: "{{ item.dest }}"
-        owner: root
-        group: root
-        mode: "{{ item.mode }}"
-      loop:
-        - {src: eligible-consume.py, dest: /usr/local/libexec/quietmesh-eligible-consume.py, mode: '0644'}
-        - {src: eligible-cutover.sh, dest: /usr/local/sbin/quietmesh-eligible-cutover, mode: '0755'}
-    - name: Install inactive cursor admission units
-      ansible.builtin.copy:
-        src: "{{ playbook_dir | dirname }}/templates/{{ item }}"
-        dest: "/etc/systemd/system/{{ item }}"
-        owner: root
-        group: root
-        mode: '0644'
-      loop: [quietmesh-eligible-consume.service, quietmesh-eligible-consume.timer]
-    - name: Validate cursor admission units
-      ansible.builtin.command:
-        argv:
-          - /usr/bin/systemd-analyze
-          - verify
-          - /etc/systemd/system/quietmesh-eligible-consume.service
-          - /etc/systemd/system/quietmesh-eligible-consume.timer
-      changed_when: false
-    - name: Reload installed units without activating cursor
-      ansible.builtin.systemd_service:
-        daemon_reload: true
