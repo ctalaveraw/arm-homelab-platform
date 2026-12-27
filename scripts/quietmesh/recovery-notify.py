@@ -19,6 +19,7 @@ from pathlib import Path
 # module installed alongside this root-owned script, never the working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notification_activation as activation
+import notification_adapters as adapters
 import notification_archive as archive
 import notification_core as core
 import notification_gotify as gotify
@@ -29,6 +30,7 @@ import notification_progress_runtime as progress_runtime
 import notification_progress_source as progress_source
 import notification_progress_state as progress_state
 import notification_receipts as receipts
+import notification_route_host as route_host
 import notification_source as sources
 import notification_trusted_source as trusted_source
 from notification_provider import (
@@ -37,6 +39,7 @@ from notification_provider import (
     require_acceptance,
     validate_presentation,
 )
+from notification_route_authority import locked_authority
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify")
 SAMPLE = BASE / "feed/status.json"
@@ -1169,8 +1172,6 @@ def routed_delivery_cycle(expected_authority, resolve_credential, profile, polic
     The host must provide authenticated admission and progress rechecks. Pass
     the same bounded route to all delivery paths; no legacy payload fallback.
     """
-    from notification_route_authority import locked_authority
-
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
     with locked_authority(state_path, sender_lock) as authority:
@@ -1190,22 +1191,26 @@ def routed_delivery_cycle(expected_authority, resolve_credential, profile, polic
                                       wall_clock, monotonic_clock, ingest=ingest, progress_dispatch=callback)
 
 
+def progress_callback(send, profile, policy, minutes, milestone_percent):
+    def callback(result, started):
+        try:
+            outcome = progress_runtime.run(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE,
+                eligible_progress_pair, result, send, now, time.monotonic,
+                started + 40, policy, minutes, milestone_percent, profile)
+            if outcome not in ("dormant", "no_ready"):
+                print("Trusted progress:", outcome, flush=True)
+            return outcome
+        except Exception as exc:  # noqa: BLE001 - keep existing delivery independent.
+            print("HOLD trusted progress:", safe_failure(exc), flush=True)
+            return "held"
+    return callback
+
+
 def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile="concise",
                    policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0, *, bounded_progress_send=None):
     """Production progress requires its own owner gate and bounded provider."""
-    callback = None
-    if bounded_progress_send is not None:
-        def callback(result, started):
-            try:
-                outcome = progress_runtime.run(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE,
-                    eligible_progress_pair, result, bounded_progress_send, now, time.monotonic,
-                    started + 40, policy, minutes, milestone_percent, profile)
-                if outcome not in ("dormant", "no_ready"):
-                    print("Trusted progress:", outcome, flush=True)
-                return outcome
-            except Exception as exc:  # noqa: BLE001 - keep existing delivery independent.
-                print("HOLD trusted progress:", safe_failure(exc), flush=True)
-                return "held"
+    callback = (progress_callback(bounded_progress_send, profile, policy, minutes, milestone_percent)
+                if bounded_progress_send is not None else None)
     _delivery_cycle(provider, legacy_status_send, profile, policy, minutes, milestone_percent,
                     STATE, SAMPLE, EVENTS, now, time.monotonic,
                     ingest=lambda: poll_trusted_source(profile), progress_dispatch=callback)
@@ -1220,15 +1225,99 @@ def load_provider_credentials():
 def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
-    credentials = load_provider_credentials()
-    provider = gotify.GotifyProvider(*credentials)
-    delivery_cycle(provider, provider.send_legacy_sample, profile, policy, minutes, milestone_percent,
-                   bounded_progress_send=gotify.BoundedGotifyProvider(*credentials).send)
+    path = ACTIVATION_ROOT / route_host.CONTROL
+    with locked_authority(STATE, sender_lock) as authority:
+        provider = route_host.selection(authority, path, now, log_root=STATE.parent / "provider-log")
+        legacy = None
+        if provider is None:
+            credentials = load_provider_credentials()
+            original = gotify.GotifyProvider(*credentials)
+
+            def guarded(send):
+                def checked(presentation):
+                    route_host.legacy_allowed(authority, path)
+                    return send(presentation)
+                return checked
+
+            class LegacyProvider:
+                send = staticmethod(guarded(original.send))
+
+            provider = LegacyProvider()
+            legacy = guarded(original.send_legacy_sample)
+            progress_send = guarded(gotify.BoundedGotifyProvider(*credentials).send)
+        else:
+            try:
+                pending = read_json(STATE)["pending"]
+            except FileNotFoundError:
+                pending = None
+            if pending is not None and pending_format(pending) != "neutral":
+                raise ValueError("legacy pending status prevents managed routing")
+            progress_send = provider.send
+        callback = progress_callback(progress_send, profile, policy, minutes, milestone_percent)
+        return _delivery_cycle_locked(provider, legacy, profile, policy, minutes, milestone_percent,
+                                      STATE, SAMPLE, EVENTS, now, time.monotonic,
+                                      ingest=lambda: poll_trusted_source(profile), progress_dispatch=callback)
 
 
-def bounded_canary(state_path, provider):
+def route_snapshot():
+    """Stable, redacted cutover evidence; no age counters or message bodies."""
+    profile, policy, minutes, milestone = deployed_settings()
+    current = now()
+    report = diagnose(STATE, SAMPLE, EVENTS, current, policy, minutes, milestone, JOURNAL_HEAD)
+    ready = progress_runtime.inventory(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE, eligible_progress_pair, current)
+    terminal = activation.inventory(ACTIVATION_ROOT, EVENTS, PROGRESS_STATE)
+    if (report["feed"] != "observed" or not 0 <= report.get("sample_age_seconds", -1) <= MAX_AGE
+            or terminal.get("state") != "active" or ready.get("state") != "active"
+            or ready.get("producer_contract_eligible") is not True
+            or ready.get("fresh_eligible_scopes") != 0
+            or ready.get("terminal_cursor") != terminal.get("cursor")):
+        raise ValueError("route review source not fresh, coupled and idle")
+    progress_info = progress_state.inspect(PROGRESS_STATE)
+    return {
+        "profile": profile, "policy": policy, "minutes": minutes, "milestone": milestone,
+        "terminal_cursor": terminal["cursor"], "source_cursors": report["source_cursors"],
+        "explicit_events": {key: report["explicit_events"][key]
+                            for key in ("initialized", "pending", "exhausted", "accepted")},
+        "progress_state_inventory": {key: progress_info[key] for key in (
+            "state", "pending_scopes", "exhausted_scopes", "fenced_pending_scopes",
+            "retired_pending_scopes", "terminal_fences", "scopes", "retired_scopes")},
+        **{key: report[key] for key in ("status_state", "status_pending", "status_pending_format",
+                                      "status_exhausted", "status_retry_attempts")},
+    }
+
+
+def route_admin(action, raw):
+    """Pause required; private JSON from stdin, no credentials or output destinations."""
+    require_state_mount()
+    require_sender_paused()
+    if not 0 < len(raw) <= 65536:
+        raise ValueError("route request size")
+    value = json.loads(raw, object_pairs_hook=adapters.unique)
+    allowed = {"target", "prior"} | ({"review"} if action == "route-apply" else set())
+    if not isinstance(value, dict) or set(value) != allowed:
+        raise ValueError("route request shape")
+    with locked_authority(STATE, sender_lock) as authority:
+        require_sender_paused()
+        if value["target"].get("provider") == "local_log" and value["target"].get("destination") != {
+                "directory": str(STATE.parent / "provider-log")}:
+            raise ValueError("local log must use dedicated sender provider-log directory")
+        if action == "route-review":
+            return route_host.request_for_review(authority, value["target"], route_snapshot(),
+                                                 int(now()), value["prior"])
+        return route_host.apply_review(authority, ACTIVATION_ROOT / route_host.CONTROL, value["target"],
+                                       value["review"], route_snapshot, now, value["prior"])
+
+
+def route_inventory():
+    with locked_authority(STATE, sender_lock) as authority:
+        return route_host.inventory(authority, ACTIVATION_ROOT / route_host.CONTROL)
+
+
+def bounded_canary(state_path, provider, *, legacy_control=None):
     """Explicit one-shot synthetic delivery; no production queue or cursor changes."""
-    with sender_lock(state_path):
+    with locked_authority(state_path, sender_lock) as authority:
+        if legacy_control is not None:
+            route_host.legacy_allowed(authority, legacy_control)
         identifier = str(uuid.uuid4())
         presentation = {"title": "QuietMesh bounded provider test (synthetic only)",
                         "body": "No recovery operation completed. Canary ID: " + identifier,
@@ -1833,7 +1922,8 @@ if __name__ == "__main__":
             print(json.dumps(asyncio.run(query_terminal_journal(previous, cutover=True)), indent=2))
         elif sys.argv[1:] == ["bounded-provider-canary"]:
             require_state_mount()
-            bounded_canary(STATE, gotify.BoundedGotifyProvider(*load_provider_credentials()))
+            bounded_canary(STATE, gotify.BoundedGotifyProvider(*load_provider_credentials()),
+                           legacy_control=ACTIVATION_ROOT / route_host.CONTROL)
         elif sys.argv[1:] == ["progress-state-self-test"]:
             progress_state_self_test()
         elif sys.argv[1:] == ["progress-self-test"]:
@@ -1970,6 +2060,17 @@ if __name__ == "__main__":
             with sender_lock(STATE):
                 core.retry_exhausted(EVENTS, sys.argv[2], now())
             print("Explicit notification: retry queued")
+        elif sys.argv[1:] in (["route-review"], ["route-apply"]):
+            print(json.dumps(route_admin(sys.argv[1], sys.stdin.buffer.read(65537)), sort_keys=True))
+        elif sys.argv[1:] == ["route-authority-receipt"]:
+            require_state_mount()
+            require_sender_paused()
+            with locked_authority(STATE, sender_lock) as authority:
+                report = authority.inspect()
+                print(json.dumps({**report, **authority.last_record_receipt()}, sort_keys=True))
+        elif sys.argv[1:] == ["route-inventory"]:
+            require_state_mount()
+            print(json.dumps(route_inventory(), sort_keys=True))
         elif sys.argv[1:] == ["diagnose-deployed"]:
             profile, policy, minutes, milestone = deployed_settings()
             report = diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone, JOURNAL_HEAD)
@@ -2007,6 +2108,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary", "paired-integration-self-test", "trusted-source-review", "pair-archive-export", "pair-archive-verify", "activation-self-test", "prepare-activation", "activate-trusted-source", "pause-activation", "resume-activation", "initialize-pending", "verify-paused", "trusted-progress-review", "progress-live-self-test", "prepare-progress-activation", "activate-progress", "pause-progress-activation", "resume-progress-activation", "verify-progress-candidate", "verify-progress-paused") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "route-inventory", "route-authority-receipt", "route-review", "route-apply", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary", "paired-integration-self-test", "trusted-source-review", "pair-archive-export", "pair-archive-verify", "activation-self-test", "prepare-activation", "activate-trusted-source", "pause-activation", "resume-activation", "initialize-pending", "verify-paused", "trusted-progress-review", "progress-live-self-test", "prepare-progress-activation", "activate-progress", "pause-progress-activation", "resume-progress-activation", "verify-progress-candidate", "verify-progress-paused") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

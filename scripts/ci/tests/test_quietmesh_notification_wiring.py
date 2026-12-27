@@ -18,8 +18,7 @@ ENTRY_POINTS = {"recovery-notify.py": "quietmesh-recovery-notify.py",
                 "notify-sample.sh": "quietmesh-notify-sample"}
 UNITS = {"quietmesh-notify-sample.service", "quietmesh-notify-send.service",
          "quietmesh-notify-canary.service", "quietmesh-notify-sample.timer", "quietmesh-notify-send.timer"}
-DORMANT = {"notification_route_authority.py", "notification_routing.py",
-           "notification_adapters.py", "notification_portable.py", "notification_bundle.py"}
+DORMANT = {"notification_bundle.py"}
 
 
 def installation():
