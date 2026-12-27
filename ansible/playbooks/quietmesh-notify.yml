@@ -20,6 +20,7 @@
           - ansible_connection == 'local'
           - (quietmesh_notify_profile | default('concise')) in ['concise', 'detailed', 'verbose', 'json', 'debug']
           - (quietmesh_notify_policy | default('normal')) in ['normal', 'quiet', 'debug']
+          - (quietmesh_notify_milestone_percent | default(0) | string) in ['0', '10', '25', '50']
           - (quietmesh_notify_progress_minutes | default(15) | string) is match('^(1[5-9]|2[0-9]|30)$')
 
     - name: Trigger state automount

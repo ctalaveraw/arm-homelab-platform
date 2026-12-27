@@ -10,6 +10,8 @@ import math
 POLICIES = ("normal", "quiet", "debug")
 DEFAULT_MINUTES = 15
 MAX_STATUS_ATTEMPTS = 6
+MILESTONE_STEPS = (0, 10, 25, 50)
+DEFAULT_MILESTONE_PERCENT = 0
 
 
 def interval_seconds(minutes):
@@ -18,7 +20,23 @@ def interval_seconds(minutes):
     return minutes * 60
 
 
-def decision(changed, important, current, last_sent_at, policy, minutes=DEFAULT_MINUTES):
+def validate_milestone(step):
+    if type(step) is not int or step not in MILESTONE_STEPS:
+        raise ValueError("milestone percent must be 0, 10, 25 or 50")
+    return step
+
+
+def crossed_milestones(previous, current, total, step):
+    """Forward percentage crossings over a stable caller-validated scope."""
+    validate_milestone(step)
+    if (not step or any(type(n) is not int for n in (previous, current, total))
+            or not 0 <= previous < current <= total or total <= 0):
+        return []
+    return [percent for percent in range(step, 101, step)
+            if previous * 100 < percent * total <= current * 100]
+
+
+def decision(changed, important, current, last_sent_at, policy, minutes=DEFAULT_MINUTES, milestone=False):
     interval = interval_seconds(minutes)
     if policy not in POLICIES:
         raise ValueError("unknown notification policy")
@@ -30,6 +48,8 @@ def decision(changed, important, current, last_sent_at, policy, minutes=DEFAULT_
         return "unchanged"
     if policy == "quiet":
         return "routine_suppressed"
+    if milestone:
+        return "milestone_eligible"
     if policy == "debug" or last_sent_at is None or current - last_sent_at >= interval:
         return "routine_eligible"
     return "routine_suppressed"
