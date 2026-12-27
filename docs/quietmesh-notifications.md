@@ -894,3 +894,58 @@ must be chosen by the operator after revalidating the current prefix;
 no inference from aggregate counters or the old journal's false flags.
 A native canary must prove admission, provider acceptance, phone receipt
 and replay without duplicates. The current read-only tool remains unchanged.
+
+### Operation-correlated progress observation v1 (preview only)
+
+The portable producer contract is defined in
+`schemas/notification-progress-v1.json`. It is separate from terminal event
+v2 and the existing aggregate recovery status view. Producers must supply
+a truthful operation identity, correlation ID, attempt, phase ID and
+human-readable phase label, monotonically increasing observation sequence,
+observed and emitted timestamps, reported state, exact cumulative count,
+optional fixed total, unit (bytes or items), and evidence references.
+Counters and timestamps have no dependencies on Proxmox, MCP or an LLM.
+
+The evaluator compares the most recent **observation** for rate estimation
+and the last **provider-accepted observation** for milestones and cadence.
+The caller needs to persist these independently per operation scope; this
+increment does not implement or activate that store. An attempt or phase
+change, denominator change, or different identity starts a new baseline.
+A conflicting sequence, out-of-order observation or counter regression
+holds the preview instead of silently inventing progress. Replaying an
+already accepted observation produces no new recommendation.
+
+Current observations more than five minutes old are stale. Rate is an
+observed average delta over a 30-second to 30-minute window in the same
+running phase; pauses, zero delta, short/long windows or resets do not yield
+a rate. ETA is an estimate from that rate and a known stable remaining
+count, omitted when unknown or greater than seven days. No rate, ETA or
+100% count proves terminal success. When the reported count reaches its
+total, the presentation explicitly says it is awaiting terminal evidence.
+Quiet mode suppresses routine milestone previews too. The thresholds use
+integer crossings against the last provider-accepted baseline, not every
+poll. The evaluator never marks a progress preview delivery-eligible.
+
+Controller acceptance is offline:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-progress
+
+An operator or future producer integration can preview its own bounded JSON
+request without reading or writing production state or using credentials:
+
+    python3 -IB scripts/quietmesh/recovery-notify.py preview-progress detailed < progress-request.json
+
+The request has exactly seven fields: `observation`, `previous` (nullable),
+`accepted` (nullable), `accepted_at` (Unix seconds, nullable iff accepted is
+null), `delivery_policy`, `minutes`, and `milestone_percent`. The three
+observations use the v1 schema. Evaluation uses the local current clock.
+Output contains both the technical structured preview and a presentation
+in the selected profile. Use only structurally bounded and redacted
+producer data; the technical preview includes the input evidence references.
+The concise presentation uses service, subject, phase label, human-readable
+count, observed rate and qualified ETA, not raw internal IDs.
+
+No progress source or timer is enabled here, no sampled status behavior
+changes, and no routine/terminal notification is sent. Actual upstream
+production, authentication, per-operation durable state, and live delivery
+acceptance require a separate reviewed integration.
