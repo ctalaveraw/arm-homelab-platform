@@ -56,7 +56,9 @@
           - /usr/bin/python3
           - -IB
           - /usr/local/libexec/notification_checkpoint_review.py
-          - "{{ quietmesh_notify_backup_mount }}/quietmesh-notify/checkpoint-{{ quietmesh_notify_backup_manifest_sha256 }}"
+          - >-
+            {{ quietmesh_notify_backup_mount ~ '/quietmesh-notify/checkpoint-' ~
+            quietmesh_notify_backup_manifest_sha256 }}
           - "{{ quietmesh_notify_backup_manifest_sha256 }}"
       changed_when: false
       when: quietmesh_notify_backup_activate | default(false) | bool
