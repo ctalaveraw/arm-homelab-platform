@@ -841,3 +841,56 @@ Loaded-settings diagnostics report archive directory candidates, not
 cryptographic verification or a safe-to-delete decision. There is no
 production restore, retention compaction or dedup tombstone migration in
 this increment. A hash is an integrity check, not an authenticity signature.
+
+### Native terminal cutover review (read-only)
+
+The existing MCP terminal journal deliberately sets every delivery eligibility
+flag to false. It exposes reported outcomes and evidence counts, not a
+notification-authorized receipt. No controller configuration enables these
+rows for delivery, even when a report says accepted.
+
+The explicit cutover review checks the full bounded publication against the
+existing saved shadow prefix. It reports the exact stream, current cursor
+candidate and prefix digest, publication age and remaining snapshot row
+slots. It separates historical and synthetic rows from native reported
+outcomes, and accepted reports with all checks reported clear from those
+with failed or unknown checks. Reported clear does not mean independently
+verified. It does not classify existing rows as deliverable. The candidate
+cursor would exclude all existing rows if later reviewed and authorized;
+it is **not** an active cursor or a selected timestamp cutoff.
+
+After deployment, the following single command rehearses an isolated
+normalized source-to-provider lifecycle and then performs the actual read-only
+cutover review, using the existing shadow checkpoint:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --review-cutover
+
+Expect `review_state=hold_producer_contract`, `activation_authorized=false`,
+`cutoff_selected=false`, and zero enqueued events. A missing or inconsistent
+shadow prefix, changed publication mid-traversal, or unavailable gateway
+holds the review. No shadow update is performed. An old idempotent snapshot
+is not evidence of active producer freshness. This is a bounded local
+journal read, not a PVE/PBS recovery action.
+
+If the upstream is unavailable, run only the isolated lifecycle:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-integration
+
+The rehearsal admits synthetic fixture rows with an explicit cutoff, excludes
+historical rows, exercises failure/backoff, verifies an archive, restores
+into a disposable ledger, replays the same source page, drains only eligible
+events through an in-memory provider and checks distinct accepted, failed
+and held presentations. It neither activates a real source nor sends a
+phone notification.
+
+For the eventual cutover, the parent must approve an explicit versioned
+notification-source projection with stable source/stream and immutable
+receipt identity, contiguous cursor semantics and separate eligibility.
+A trusted producer must bind each native event's actual occurrence and
+observation timestamps, reported versus independently verified evidence,
+and required cleanup/postcondition status. Historical and synthetic
+records remain excluded. The occurrence cutoff and exact starting cursor
+must be chosen by the operator after revalidating the current prefix;
+no inference from aggregate counters or the old journal's false flags.
+A native canary must prove admission, provider acceptance, phone receipt
+and replay without duplicates. The current read-only tool remains unchanged.
