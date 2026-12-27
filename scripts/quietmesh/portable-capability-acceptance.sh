@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Workstation-only review of an explicitly selected trusted MCP commit.
+set -euo pipefail
+if [[ $# != 2 || ! $2 =~ ^[a-f0-9]{40}$ || $(id -u) == 0 ]]; then
+    echo 'Usage (nonroot): portable-capability-acceptance.sh MCP_CHECKOUT REVIEWED_COMMIT' >&2
+    exit 2
+fi
+repo=$(realpath -- "$1")
+sha=$2
+[[ $(git -C "$repo" rev-parse --verify "$sha^{commit}") == "$sha" ]]
+# No fetch, checkout movement, SSH, service action or persistent artifact.
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+git -C "$repo" archive "$sha" | tar -xf - -C "$tmp"
+cd "$tmp"
+printf '=== OFFLINE SOURCE ACCEPTANCE %s ===\n' "$sha"
+python3 -B -m unittest discover -s tests -p test_portable_p2.py -v
+if [[ -f tests/test_portable_legacy_wave.py ]]; then
+    python3 -B -m unittest discover -s tests -p test_portable_legacy_wave.py -v
+    python3 -B -m gateway.legacy_portable inventory --service network_stats_readonly
+else
+    echo 'Legacy expansion suite absent on this earlier reviewed commit; not accepted'
+fi
+if [[ -f tests/test_portable_inventory_providers.py ]]; then
+    python3 -B -m unittest discover -s tests -p test_portable_inventory_providers.py -v
+else
+    echo "Inventory and scope suite absent on this earlier reviewed commit; not accepted"
+fi
+python3 -B -m gateway.portable_benchmark --attempts 3
+python3 -B -m gateway.portable_bundle build "$tmp/review.pyz"
+python3 -B -m gateway.portable_bundle verify "$tmp/review.pyz"
+python3 -B "$tmp/review.pyz" legacy inventory --service openwrt_readonly
+echo 'PASS offline reviewed portable suites; no live rollout or authorization changes'
