@@ -8,11 +8,13 @@ read interface; this module has no filesystem, network or queue access.
 import datetime as dt
 import hashlib
 import json
+import math
 import re
 from collections import Counter
 
 SCHEMA = "quietmesh.terminal-snapshot.v1"
 CHECKPOINT_SCHEMA = "quietmesh.notification.shadow-checkpoint.v1"
+HEAD_SCHEMA = "quietmesh.notification.journal-head.v1"
 PAGE_SIZE = 10
 MAX_ROWS = 512
 MAX_PAGE_BYTES = 128 * 1024
@@ -217,6 +219,63 @@ class JournalAudit:
         if self.previous is not None:
             result["shadow_prefix_verified_rows"] = self.previous["rows_audited"]
         return result
+
+
+def head_marker(state, sampled_at):
+    require(state in ("unavailable", "hold"))
+    require(type(sampled_at) in (int, float) and math.isfinite(sampled_at))
+    return {"schema": HEAD_SCHEMA, "state": state, "sampled_at": sampled_at,
+            "delivery_eligible": False}
+
+
+def head_projection(page, sampled_at, previous=None):
+    """Validate only page zero; never advance the shadow or a production cursor."""
+    audit = JournalAudit(previous)
+    audit.accept(page)
+    require(type(sampled_at) in (int, float) and math.isfinite(sampled_at))
+    require(utc(page["published_at"]).timestamp() <= sampled_at + 5)
+    return {"schema": HEAD_SCHEMA, "state": "connected_read_only", "sampled_at": sampled_at,
+            "published_at": page["published_at"], "reported_total": page["total"],
+            "head_rows_validated": audit.after, "all_rows_in_head": audit.complete,
+            "continuity": ("not_initialized" if previous is None else
+                           "prefix_verified" if audit.prefix_verified else "full_audit_required"),
+            "delivery_eligible": False}
+
+
+def validate_head(value):
+    """Strictly validate the redacted local handoff before diagnostics."""
+    require(isinstance(value, dict))
+    require(value.get("schema") == HEAD_SCHEMA and value.get("delivery_eligible") is False)
+    sampled = value.get("sampled_at")
+    require(type(sampled) in (int, float) and math.isfinite(sampled))
+    if value.get("state") in ("unavailable", "hold"):
+        require(set(value) == {"schema", "state", "sampled_at", "delivery_eligible"})
+    else:
+        require(value.get("state") == "connected_read_only")
+        require(set(value) == {"schema", "state", "sampled_at", "published_at", "reported_total",
+                               "head_rows_validated", "all_rows_in_head", "continuity", "delivery_eligible"})
+        require(utc(value["published_at"]).timestamp() <= sampled + 5)
+        total = value["reported_total"]
+        require(integer(total, 0, MAX_ROWS))
+        require(type(value["head_rows_validated"]) is int
+                and value["head_rows_validated"] == min(PAGE_SIZE, total))
+        require(value["all_rows_in_head"] is (total <= PAGE_SIZE))
+        require(value["continuity"] in ("not_initialized", "prefix_verified", "full_audit_required"))
+    return value
+
+
+def head_health(value, current, max_age=300):
+    """Current diagnostic projection; publication age does not prove active work."""
+    validate_head(value)
+    age = current - value["sampled_at"]
+    if not -5 <= age <= max_age:
+        return {"state": "stale", "probe_age_seconds": round(age), "delivery_eligible": False}
+    result = {"state": value["state"], "probe_age_seconds": round(age), "delivery_eligible": False}
+    if value["state"] == "connected_read_only":
+        result.update({key: value[key] for key in ("published_at", "reported_total",
+                       "head_rows_validated", "all_rows_in_head", "continuity")})
+        result["publication_age_seconds"] = round(current - utc(value["published_at"]).timestamp())
+    return result
 
 
 async def audit_pages(fetch, previous=None):

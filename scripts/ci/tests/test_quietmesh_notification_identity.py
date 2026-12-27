@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+from test_quietmesh_notify import notify
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -20,6 +22,18 @@ class NotificationIdentityTests(unittest.TestCase):
         ]
         playbook = yaml.safe_load((ROOT / "ansible/playbooks/quietmesh-notify.yml").read_text())
         self.tasks = playbook[0]["tasks"]
+
+    def test_loaded_settings_parser(self):
+        prefix = ("{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -IB "
+                  "/usr/local/libexec/quietmesh-recovery-notify.py send ")
+        self.assertEqual(notify.parse_sender_settings(prefix + "verbose quiet 30 25 ; }"),
+                         ("verbose", "quiet", 30, 25))
+        self.assertEqual(notify.parse_sender_settings(prefix + "concise normal 15 ; }"),
+                         ("concise", "normal", 15, 0))
+        for args in ("bad normal 15 10", "concise normal 5 10", "concise normal 15 11",
+                     "concise normal 15 10 secret", "concise normal 15 10 ; argv[]=bad"):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                notify.parse_sender_settings(prefix + args + " ; }")
 
     def test_manual_sampler_matches_systemd_credentials(self):
         match = re.search(r"^run_as_sampler\(\) \{\n.*?^\}", self.helper, re.MULTILINE | re.DOTALL)

@@ -214,8 +214,8 @@ pass the same policy and interval to the diagnostic CLI, e.g.:
 
     sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py diagnose normal 30
 
-The standard acceptance helper reports the default normal/15-minute diagnostic
-view, not the deployed custom arguments. After applying, the isolated policy
+The standard acceptance helper reads the loaded sender unit arguments and
+reports the actual configured profile, policy, interval and milestone step. After applying, the isolated policy
 fixture needs no phone check or network:
 
     sudo bash scripts/quietmesh/notify-accept.sh --test-policy
@@ -246,8 +246,8 @@ Read-only diagnostics with equivalent policy/interval/step:
 
     sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py diagnose normal 15 10
 
-The acceptance helper uses default policy/interval/step, so a non-default
-diagnostic invocation is needed to inspect that configuration.
+The acceptance helper reports the loaded settings without requiring a custom
+diagnostic invocation. Preserve the desired step on subsequent deployments.
 
 ### Sampled-status retry and outage behavior
 
@@ -686,8 +686,7 @@ optionally exercise the actual read interface:
 
     sudo bash scripts/quietmesh/notify-accept.sh --audit-journal
 
-The standard acceptance helper still reports the normal/15 sampled
-diagnostic view. The journal audit runs as quietmesh-mcp, not the sender,
+The journal audit runs as quietmesh-mcp, not the sender,
 has no Gotify credentials, changes no permissions, and doesn't write feed,
 cursor, outbox or journal state. No periodic audit timer is installed.
 If the live view isn't available yet, the offline acceptance is sufficient
@@ -764,3 +763,34 @@ helper. Do not delete or replace a baseline; if initialization reports
 one already exists, use `--check-shadow` rather than reinitializing.
 If the access preflight still holds, report the exact redacted HOLD and
 reconcile the actual ACL/identity evidence before changing anything.
+
+
+### Periodic journal head readiness and deployed settings
+
+The existing sampler publishes its normal status first, then reads at most
+one terminal-journal page (offset zero) with a separate five-second timeout
+inside the existing session deadline. The gateway reads a bounded local
+snapshot; this probe adds no PVE/PBS SSH calls and no additional timer.
+The sampler writes only a redacted, group-readable diagnostic handoff
+in its existing feed directory. It never changes the shadow baseline,
+production source cursor, outbox or delivery eligibility.
+
+The sender diagnostic distinguishes a missing, stale, unavailable or held
+probe from a connected read-only head. Probe age is distinct from publication
+age: a freshly read old snapshot is not evidence of current operations.
+A validated first page is not a full audit. If the saved prefix extends beyond
+the first page, the diagnostic reports full audit required; use the existing
+explicit shadow check for full continuity. No readiness state sends a phone
+notification or establishes a cutoff for production admission.
+
+The acceptance helper reads the loaded sender ExecStart arguments (not the
+default policy or the operator's last command). Unsupported or unrecognized
+arguments fail closed rather than reporting guessed settings. Accept with:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-readiness
+
+This offline fixture does not force a live sample, change production state
+or send a message. A new handoff may be absent until the next timer sample.
+Read the actual loaded settings and latest head at any time:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py diagnose-deployed
