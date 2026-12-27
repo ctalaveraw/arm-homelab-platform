@@ -794,3 +794,50 @@ or send a message. A new handoff may be absent until the next timer sample.
 Read the actual loaded settings and latest head at any time:
 
     sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py diagnose-deployed
+
+### Explicit ledger archive and restore rehearsal
+
+The explicit event ledger can be archived independently of provider or
+application. It includes every retained event, canonical ID/content, render
+profile, delivery status, retry attempt and due time, provider acceptance
+time, and the exact source cursor, cutoff and last-page replay digest.
+It does **not** include provider credentials, sampled-status state, observer
+feed or the shadow checkpoint. The archive is sensitive because event
+bodies and evidence references are present. Keep it private; do not paste
+the database or upload it to Git.
+
+Acceptance is isolated and creates no production archive:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-archive
+
+Optional operator maintenance on the controller, after review:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py archive-export
+
+This acquires the existing sender lock (busy means retry later), validates
+the private ledger, uses SQLite's consistent snapshot API, checks an exact
+logical digest and file SHA256, and writes a new private directory under
+`sender/archives`. The manifest is written last; incomplete directories
+are not valid archives. No original rows are changed. A source admission
+that commits after the snapshot is not included. Copying a live SQLite
+file directly is not equivalent to this operation.
+
+Limits: 256 MiB per database, four archive-directory entries, free-space
+guard, and a 20-second SQLite copy budget (validation and hashing are
+additional). The sender lock is held through export; this is manual
+maintenance, not a routine timer. No old archive is automatically deleted.
+An archive stored on the same state mount is not an independent backup.
+Move a verified copy to your established private backup workflow if desired.
+
+To verify a named archive and rehearse restoration into a disposable
+database, substituting the exact archive name returned by export:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py archive-verify ledger-XXXXXXXX
+
+The check validates the exact snapshot schema, physical and logical digests,
+and restored event/cursor metadata; the temporary restored database is
+removed. No provider is called and no live database is replaced.
+Loaded-settings diagnostics report archive directory candidates, not
+cryptographic verification or a safe-to-delete decision. There is no
+production restore, retention compaction or dedup tombstone migration in
+this increment. A hash is an integrity check, not an authenticity signature.

@@ -18,6 +18,7 @@ from pathlib import Path
 # The deployment uses Python isolated mode (-I), so import only the sibling
 # module installed alongside this root-owned script, never the working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import notification_archive as archive
 import notification_core as core
 import notification_gotify as gotify
 import notification_journal_audit as journal_audit
@@ -32,6 +33,7 @@ SHADOW = BASE / "feed/terminal-journal-shadow.json"
 JOURNAL_HEAD = BASE / "feed/terminal-journal-head.json"
 STATE = BASE / "sender/state.json"
 EVENTS = BASE / "sender/events-v2.sqlite3"
+ARCHIVES = BASE / "sender/archives"
 PHASES = (
     "census_required", "historical_byte_match", "archive_qualification_required",
     "capture_admission_required", "admission_observed_recheck_required",
@@ -1223,6 +1225,28 @@ def lifecycle_self_test():
     print("PASS isolated ledger lifecycle, cursor inventory and milestone policy; no production writes or delivery")
 
 
+def archive_self_test():
+    """Private isolated ledger export, verification and disposable restore."""
+    current = 1798271000
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "events"
+        event = test_event(current)
+        core.enqueue(path, event, current)
+        path.chmod(0o600)
+        core.dispatch_one(path, current, lambda _: None)
+        stamp = dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat()
+        sources.activate(path, "fixture.archive", "fixture-stream", 0, stamp, current)
+        before = path.read_bytes()
+        saved = archive.export_snapshot(path, root / "archives")
+        report = archive.verify_archive(root / "archives" / saved["archive"], rehearse=True)
+        if (report["counts"]["accepted"] != 1 or report["source_count"] != 1
+                or not report["restore_rehearsed"] or path.read_bytes() != before
+                or core.enqueue(path, event, current)):
+            raise ValueError("archive fixture failed")
+    print("PASS isolated ledger export and restore rehearsal; no production writes or delivery")
+
+
 def readiness_self_test():
     """Synthetic head, shadow prefix, freshness and loaded settings only."""
     stamp = "2026-12-26T00:00:00Z"
@@ -1266,6 +1290,21 @@ if __name__ == "__main__":
             journal_audit.self_test()
         elif sys.argv[1:] == ["journal-audit"]:
             print(json.dumps(asyncio.run(query_terminal_journal()), indent=2))
+        elif sys.argv[1:] == ["archive-self-test"]:
+            archive_self_test()
+        elif sys.argv[1:] == ["archive-export"]:
+            require_state_mount()
+            os.umask(0o077)
+            with sender_lock(STATE):
+                print(json.dumps(archive.export_snapshot(EVENTS, ARCHIVES), indent=2))
+        elif len(sys.argv) == 3 and sys.argv[1] == "archive-verify":
+            require_state_mount()
+            os.umask(0o077)
+            name = sys.argv[2]
+            if not re.fullmatch(r"ledger-[a-z0-9_]{8}", name):
+                raise ValueError("invalid archive name")
+            archive.private_path(ARCHIVES, directory=True)
+            print(json.dumps(archive.verify_archive(ARCHIVES / name, rehearse=True), indent=2))
         elif sys.argv[1:] == ["readiness-self-test"]:
             readiness_self_test()
         elif sys.argv[1:] == ["lifecycle-self-test"]:
@@ -1317,7 +1356,7 @@ if __name__ == "__main__":
             profile, policy, minutes, milestone = deployed_settings()
             report = diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone, JOURNAL_HEAD)
             print(json.dumps({**report, "settings_source": "loaded_systemd_execstart",
-                              "profile": profile}, indent=2))
+                              "profile": profile, "archive_inventory": archive.inspect(ARCHIVES)}, indent=2))
         elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
             minutes = int(sys.argv[3]) if len(sys.argv) >= 4 else cadence.DEFAULT_MINUTES
@@ -1343,6 +1382,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
