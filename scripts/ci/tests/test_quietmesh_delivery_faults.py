@@ -320,7 +320,8 @@ class DeliveryFaultTests(unittest.TestCase):
 
 
 class BoundedWorkerTests(unittest.TestCase):
-    presentation = {"title": "Fixture", "body": "Synthetic", "severity": "warning"}
+    def setUp(self):
+        self.presentation = {"title": "Fixture", "body": "Synthetic", "severity": "warning"}
 
     def test_worker_secret_only_in_stdin_and_fixed_timeout(self):
         token = "fixture-secret-not-real"

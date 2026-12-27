@@ -18,7 +18,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from notification_provider import Presentation, validate_presentation  # noqa: E402
+from notification_provider import Presentation, validate_presentation
 
 PRIORITIES = {"debug": 1, "info": 4, "warning": 6, "error": 8, "critical": 10}
 
