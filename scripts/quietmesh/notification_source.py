@@ -189,3 +189,26 @@ def inspect_source(path, source):
                 "cutoff": cutoff, "cursor": position}
     finally:
         db.close()
+
+
+def inspect_all(path):
+    """Local cursor inventory only; no claim of upstream freshness or trust."""
+    result = {"state": "not_activated", "count": 0, "cursors": [],
+              "upstream_freshness": "not_checked"}
+    if not path.exists():
+        return result
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        db.execute("BEGIN")
+        if not has_table(db):
+            return result
+        rows = db.execute(
+            "SELECT source,initial_cursor,current_cursor FROM notification_sources ORDER BY source LIMIT ?",
+            (MAX_SOURCES + 1,)).fetchall()
+        if len(rows) > MAX_SOURCES:
+            raise SourceHold("source inventory exceeds limit")
+        return {**result, "state": "activated" if rows else "not_activated", "count": len(rows),
+                "cursors": [{"source": name, "initial": initial, "current": current}
+                            for name, initial, current in rows]}
+    finally:
+        db.close()

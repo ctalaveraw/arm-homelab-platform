@@ -327,6 +327,8 @@ def safe_failure(exc):
         return "terminal journal unavailable, inconsistent or not in the read-only contract"
     if isinstance(exc, core.EventConflict):
         return "explicit event ID conflicts with recorded content"
+    if isinstance(exc, core.HistoryFull):
+        return "retained notification history full; operator maintenance required"
     if isinstance(exc, core.LedgerFull):
         return "explicit event ledger full; operator maintenance required"
     if isinstance(exc, (ValueError, TypeError)):
@@ -395,7 +397,21 @@ PHASE_LABELS = {
 }
 
 
-def notification_event(value, data, previous=None, current=None):
+def observed_milestones(value, previous, step):
+    """Only a forward historical-match ratio on the same observed plan."""
+    cadence.validate_milestone(step)
+    if (not previous or value["state"] != "observed" or previous["state"] != "observed"
+            or value["plan_id"] != previous["plan_id"]):
+        return []
+    phases, prior = value["phases"], previous["phases"]
+    total = sum(phases.values())
+    if total != sum(prior.values()):
+        return []
+    return cadence.crossed_milestones(prior["historical_byte_match"],
+                                     phases["historical_byte_match"], total, step)
+
+
+def notification_event(value, data, previous=None, current=None, milestone_percent=0):
     """Recovery adapter: compose an event from the validated safe projection."""
     event = {
         "schema": "quietmesh.notification.v1",
@@ -452,6 +468,10 @@ def notification_event(value, data, previous=None, current=None):
             details.append(f"Preview headroom above buffer: {capacity['above_buffer_bytes'] / 2**30:.1f} GiB.")
     if holds or partial:
         details.append(f"Historical native receipt holds: {holds}; visibility {'partial' if partial else 'observed'}.")
+    milestones = observed_milestones(value, previous, milestone_percent)
+    if milestones:
+        details.append("Historical byte-match milestones crossed: " +
+                       ", ".join(f"{percent}%" for percent in milestones) + " (observed only).")
     details.append("Observation only; not job completion. No capture or release authorized.")
     times = {target: data[f"{target}_observed_at"] for target in ("pve", "pbs")}
     action = (
@@ -554,10 +574,11 @@ def meaningful_change(value, previous):
     return value.get("capacity", {}).get("preview_count") != previous.get("capacity", {}).get("preview_count")
 
 
-def should_notify(changed, important, current, last_sent_at, policy, minutes=cadence.DEFAULT_MINUTES):
+def should_notify(changed, important, current, last_sent_at, policy, minutes=cadence.DEFAULT_MINUTES,
+                  milestone=False):
     """Compatibility wrapper around the provider-neutral policy decision."""
-    return cadence.decision(changed, important, current, last_sent_at, policy, minutes) in (
-        "immediate", "routine_eligible",
+    return cadence.decision(changed, important, current, last_sent_at, policy, minutes, milestone) in (
+        "immediate", "routine_eligible", "milestone_eligible",
     )
 
 
@@ -624,8 +645,9 @@ def attempt_status(state_path, state, current, send, legacy_send=None):
 
 
 def reconcile(state_path, sample_path, current, send, profile="concise", policy="normal",
-              minutes=cadence.DEFAULT_MINUTES, legacy_send=None):
+              minutes=cadence.DEFAULT_MINUTES, legacy_send=None, milestone_percent=0):
     cadence.interval_seconds(minutes)
+    cadence.validate_milestone(milestone_percent)
     if policy not in POLICIES:
         raise ValueError("unknown notification policy")
     if profile not in PROFILES:
@@ -667,12 +689,13 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
             write_json(state_path, state, 0o600)
         return delivered
     important = important_transition(value, state["last"])
+    milestones = observed_milestones(value, state["last"], milestone_percent)
     if not should_notify(meaningful_change(value, state["last"]) or important, important,
-                         current, state.get("last_sent_at"), policy, minutes):
+                         current, state.get("last_sent_at"), policy, minutes, bool(milestones)):
         if discarded:
             write_json(state_path, state, 0o600)
         return delivered
-    event = notification_event(value, data, state["last"], current)
+    event = notification_event(value, data, state["last"], current, milestone_percent)
     presentation = render_status(event, profile)
     state["pending"] = {
         "value": value, "event": event, "presentation": presentation, **carry,
@@ -814,13 +837,16 @@ def preview(profile):
     print(json.dumps({"event": event, "payload": render_event(event, profile)}, indent=2))
 
 
-def diagnose(state_path, sample_path, event_path, current, policy="normal", minutes=cadence.DEFAULT_MINUTES):
+def diagnose(state_path, sample_path, event_path, current, policy="normal", minutes=cadence.DEFAULT_MINUTES,
+             milestone_percent=0):
     """Redacted diagnostics: bounded exhausted IDs, no credentials or payloads."""
     if policy not in POLICIES:
         raise ValueError("invalid notification policy")
     data, value = read_effective(sample_path, current)
     report = {"feed": value["state"], "policy": policy,
               "explicit_events": core.inspect(event_path, current),
+              "source_cursors": sources.inspect_all(event_path),
+              "milestone_percent": cadence.validate_milestone(milestone_percent),
               "progress_interval_seconds": cadence.interval_seconds(minutes)}
     sampled = data.get("sampled_at")
     if type(sampled) in (float, int):
@@ -860,12 +886,14 @@ def diagnose(state_path, sample_path, event_path, current, policy="normal", minu
         retry == "exhausted" and not meaningful_change(value, pending["value"])
         or exhausted is not None and not meaningful_change(value, exhausted["value"])
     )
-    candidate = cadence.decision(changed, important, current, age, policy, minutes)
+    milestones = observed_milestones(value, state["last"], milestone_percent)
+    report["status_milestones_crossed"] = milestones
+    candidate = cadence.decision(changed, important, current, age, policy, minutes, bool(milestones))
     report["status_decision"] = (
         "retry_waiting" if pending_decision == "retry_pending" and retry == "waiting" else
         "retry_pending" if pending_decision == "retry_pending" and retry == "ready" else
         "status_exhausted" if blocked else
-        "retry_waiting" if retry == "waiting" and candidate == "routine_eligible" else
+        "retry_waiting" if retry == "waiting" and candidate in ("routine_eligible", "milestone_eligible") else
         candidate
     )
     return report
@@ -984,26 +1012,28 @@ def source_self_test():
 
 
 def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile="concise",
-                   policy="normal", minutes=cadence.DEFAULT_MINUTES):
+                   policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
     """Drain a bounded urgent burst first; both new paths share the provider."""
     cadence.interval_seconds(minutes)
+    cadence.validate_milestone(milestone_percent)
     with sender_lock(STATE):
         result = core.dispatch_burst(EVENTS, provider.send, now, time.monotonic)
         if result["accepted"]:
             print("Explicit notifications: provider accepted", result["accepted"], "stop:", result["stop"])
             return
         changed = reconcile(STATE, SAMPLE, now(), provider.send, profile, policy, minutes,
-                            legacy_send=legacy_status_send)
+                            legacy_send=legacy_status_send, milestone_percent=milestone_percent)
         print("Recovery notification:", "delivered" if changed else "no sampled status delivery")
 
 
-def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES):
+def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
     cadence.interval_seconds(minutes)
+    cadence.validate_milestone(milestone_percent)
     creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
     origin = (creds / "origin").read_text().strip()
     token = (creds / "token").read_text().removesuffix("\n")
     provider = gotify.GotifyProvider(origin, token)
-    delivery_cycle(provider, provider.send_legacy_sample, profile, policy, minutes)
+    delivery_cycle(provider, provider.send_legacy_sample, profile, policy, minutes, milestone_percent)
 
 
 def provider_self_test():
@@ -1078,6 +1108,37 @@ def wave_self_test():
     print("PASS isolated neutral sampled persistence, legacy rollback and bounded urgent drain; no production delivery")
 
 
+def lifecycle_self_test():
+    """Temporary ledger and cursor facts; no archive, upstream call or network."""
+    current = 1798271000
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "events"
+        if sources.inspect_all(path)["state"] != "not_activated" or path.exists():
+            raise ValueError("inactive source fixture failed")
+        event = test_event(current)
+        core.enqueue(path, event, current)
+        if core.dispatch_one(path, current, lambda _: None) != "accepted":
+            raise ValueError("accepted lifecycle fixture failed")
+        health = core.inspect(path, current + core.RETENTION_REVIEW_SECONDS)
+        if (health["active_remaining"] != core.MAX_EVENTS
+                or health["retained_remaining"] != core.MAX_RETAINED_EVENTS - 1
+                or health["accepted_older_than_30d"] != 1
+                or core.enqueue(path, event, current)):
+            raise ValueError("retention and dedup fixture failed")
+        stamp = dt.datetime.fromtimestamp(current, dt.timezone.utc).isoformat()
+        sources.activate(path, "fixture.lifecycle", "fixture-stream", 0, stamp, current)
+        before = path.read_bytes()
+        report = sources.inspect_all(path)
+        if (report["count"] != 1 or report["cursors"][0]["current"] != 0
+                or report["upstream_freshness"] != "not_checked" or path.read_bytes() != before):
+            raise ValueError("source inventory fixture failed")
+        if (cadence.crossed_milestones(4, 6, 54, 10) != [10]
+                or cadence.decision(True, False, current, current, "normal", milestone=True) != "milestone_eligible"
+                or cadence.decision(True, False, current, current, "quiet", milestone=True) != "routine_suppressed"):
+            raise ValueError("milestone fixture failed")
+    print("PASS isolated ledger lifecycle, cursor inventory and milestone policy; no production writes or delivery")
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["sample"]:
@@ -1093,6 +1154,8 @@ if __name__ == "__main__":
             journal_audit.self_test()
         elif sys.argv[1:] == ["journal-audit"]:
             print(json.dumps(asyncio.run(query_terminal_journal()), indent=2))
+        elif sys.argv[1:] == ["lifecycle-self-test"]:
+            lifecycle_self_test()
         elif sys.argv[1:] == ["wave-self-test"]:
             wave_self_test()
         elif sys.argv[1:] == ["provider-self-test"]:
@@ -1136,22 +1199,24 @@ if __name__ == "__main__":
             with sender_lock(STATE):
                 core.retry_exhausted(EVENTS, sys.argv[2], now())
             print("Explicit notification: retry queued")
-        elif len(sys.argv) in (2, 3, 4) and sys.argv[1] == "diagnose":
+        elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] == "diagnose":
             policy = sys.argv[2] if len(sys.argv) >= 3 else "normal"
-            minutes = int(sys.argv[3]) if len(sys.argv) == 4 else cadence.DEFAULT_MINUTES
-            print(json.dumps(diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes), indent=2))
+            minutes = int(sys.argv[3]) if len(sys.argv) >= 4 else cadence.DEFAULT_MINUTES
+            milestone = int(sys.argv[4]) if len(sys.argv) == 5 else 0
+            print(json.dumps(diagnose(STATE, SAMPLE, EVENTS, now(), policy, minutes, milestone), indent=2))
         elif len(sys.argv) in (2, 3) and sys.argv[1] in ("enqueue", "enqueue-test"):
             profile = sys.argv[2] if len(sys.argv) == 3 else "concise"
             event = (test_event(now()) if sys.argv[1] == "enqueue-test"
                      else core.load_event(sys.stdin.buffer.read(core.MAX_EVENT_BYTES + 1)))
             enqueue_event(event, profile)
-        elif len(sys.argv) in (2, 3, 4, 5) and sys.argv[1] in ("send", "preview"):
+        elif len(sys.argv) in (2, 3, 4, 5, 6) and sys.argv[1] in ("send", "preview"):
             profile = sys.argv[2] if len(sys.argv) >= 3 else "concise"
             policy = sys.argv[3] if len(sys.argv) >= 4 else "normal"
             if profile not in PROFILES:
                 raise ValueError("invalid profile")
             if sys.argv[1] == "send":
-                sender(profile, policy, int(sys.argv[4]) if len(sys.argv) == 5 else cadence.DEFAULT_MINUTES)
+                sender(profile, policy, int(sys.argv[4]) if len(sys.argv) >= 5 else cadence.DEFAULT_MINUTES,
+                       int(sys.argv[5]) if len(sys.argv) == 6 else 0)
             else:
                 if len(sys.argv) >= 4:
                     raise ValueError("preview does not accept policy")
@@ -1159,6 +1224,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

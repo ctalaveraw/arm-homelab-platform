@@ -26,6 +26,20 @@ class GenericPolicyTests(unittest.TestCase):
         self.assertEqual(cadence.pending_decision(False, False, True, "normal"), "discard_superseded")
         self.assertEqual(cadence.pending_decision(False, False, False, "quiet"), "discard_quiet")
 
+    def test_milestone_integer_crossings_and_policy(self):
+        for invalid in (True, -1, 5, 10.0, "10", 100):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                cadence.validate_milestone(invalid)
+        self.assertEqual(cadence.crossed_milestones(4, 6, 54, 10), [10])
+        self.assertEqual(cadence.crossed_milestones(0, 54, 54, 25), [25, 50, 75, 100])
+        self.assertEqual(cadence.crossed_milestones(6, 4, 54, 10), [])
+        self.assertEqual(cadence.crossed_milestones(4, 6, 54, 0), [])
+        self.assertEqual(cadence.crossed_milestones(1, 2, 0, 10), [])
+        self.assertEqual(cadence.decision(True, False, NOW, NOW, "normal", milestone=True),
+                         "milestone_eligible")
+        self.assertEqual(cadence.decision(True, False, NOW, NOW, "quiet", milestone=True),
+                         "routine_suppressed")
+
 
 class SamplePolicyTests(unittest.TestCase):
     def setUp(self):
@@ -100,6 +114,44 @@ class SamplePolicyTests(unittest.TestCase):
         self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 1800, self.sent.append, minutes=30))
         self.assertIn("+3 since last delivered status", self.sent[-1]["body"])
         self.assertEqual(notify.read_json(self.state)["last_sent_at"], NOW + 1800)
+
+    def test_milestone_bypasses_normal_cadence_once_not_quiet(self):
+        self.write_sample(NOW + 1, 2)
+        before = self.state.read_bytes()
+        report = notify.diagnose(self.state, self.sample, self.queue, NOW + 1, milestone_percent=10)
+        self.assertEqual(report["status_milestones_crossed"], [10])
+        self.assertEqual(report["status_decision"], "milestone_eligible")
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertFalse(notify.reconcile(self.state, self.sample, NOW + 1, self.sent.append,
+                                          policy="quiet", milestone_percent=10))
+        self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 1, self.sent.append,
+                                         milestone_percent=10))
+        self.assertIn("10% (observed only)", self.sent[-1]["body"])
+        self.assertIn("not job completion", self.sent[-1]["body"])
+        self.assertFalse(notify.reconcile(self.state, self.sample, NOW + 2, self.sent.append,
+                                          milestone_percent=10))
+
+    def test_milestone_never_crosses_different_plan_or_total(self):
+        _, previous = notify.read_effective(self.sample, NOW)
+        self.write_sample(NOW + 1, 2)
+        _, value = notify.read_effective(self.sample, NOW + 1)
+        value["plan_id"] = "b" * 64
+        self.assertEqual(notify.observed_milestones(value, previous, 10), [])
+        value["plan_id"] = previous["plan_id"]
+        value["phases"]["census_required"] += 1
+        self.assertEqual(notify.observed_milestones(value, previous, 10), [])
+
+    def test_milestone_retry_carries_backoff_and_original_payload(self):
+        self.write_sample(NOW + 1, 2)
+        with self.assertRaises(TimeoutError):
+            notify.reconcile(self.state, self.sample, NOW + 1,
+                             lambda _: (_ for _ in ()).throw(TimeoutError()), milestone_percent=10)
+        pending = notify.read_json(self.state)["pending"]
+        self.assertFalse(notify.reconcile(self.state, self.sample, NOW + 2, self.sent.append,
+                                          milestone_percent=10))
+        self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 61, self.sent.append,
+                                         milestone_percent=10))
+        self.assertEqual(self.sent[-1], pending["presentation"])
 
 
 if __name__ == "__main__":

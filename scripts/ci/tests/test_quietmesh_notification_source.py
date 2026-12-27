@@ -120,6 +120,32 @@ class SourceCursorTests(unittest.TestCase):
         self.assertEqual(self.position(), 1)
         self.assertEqual(core.inspect(self.path)["pending"], 1)
 
+    def test_local_source_inventory_inactive_and_read_only(self):
+        empty = sources.inspect_all(self.path)
+        self.assertEqual(empty["state"], "not_activated")
+        self.assertFalse(self.path.exists())
+        self.activate()
+        sources.admit_page(self.path, page(0, [live(1)]), NOW)
+        before = self.path.read_bytes()
+        report = sources.inspect_all(self.path)
+        self.assertEqual((report["state"], report["count"], report["upstream_freshness"]),
+                         ("activated", 1, "not_checked"))
+        self.assertEqual(report["cursors"][0]["current"], 1)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_retained_capacity_holds_source_cursor_without_forgetting_accepted(self):
+        self.activate()
+        receipt = batch_at()["receipts"][0]
+        sources.admit_page(self.path, page(0, [live(1, receipt)]), NOW)
+        core.dispatch_one(self.path, NOW, lambda _: None)
+        with patch.object(core, "MAX_RETAINED_EVENTS", 1):
+            with self.assertRaises(core.HistoryFull):
+                sources.admit_page(self.path, page(1, [live(2)]), NOW)
+            self.assertEqual(self.position(), 1)
+            result = sources.admit_page(self.path, page(1, [live(2, receipt)]), NOW)
+            self.assertEqual((result["created"], result["duplicates"], self.position()), (0, 1, 2))
+        self.assertEqual(core.inspect(self.path)["accepted"], 1)
+
     def test_existing_event_dedup_and_fixed_cutoff(self):
         self.activate()
         past = batch_at(NOW - 30)["receipts"][0]

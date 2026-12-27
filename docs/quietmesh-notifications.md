@@ -225,6 +225,30 @@ normal/concise combination is recommended for overnight recovery. Persist
 non-default choices in operator deployment variables; rerunning without them
 restores defaults. Gotify priority is independent of cadence.
 
+### Optional observed progress milestones
+
+Default `quietmesh_notify_milestone_percent=0` preserves the current
+cadence. Set 10, 25 or 50 to deliver a coalesced update when the historical
+byte-match ratio crosses a forward percentage threshold since the last
+provider-accepted observation, for the same plan and fixed denominator.
+A threshold crossing can bypass the normal cooldown, but quiet mode
+still suppresses it; important safety transitions retain precedence.
+A changed plan, changed denominator, timestamp-only update or regression
+cannot produce a milestone. Multiple crossed thresholds are included in
+one observation, never fabricated terminal events. Failed attempts keep
+the original presentation and routine retry/backoff rules.
+
+For example (persist this choice in operator deployment variables):
+
+    ansible-playbook -K ansible/playbooks/quietmesh-notify.yml -e quietmesh_notify_milestone_percent=10
+
+Read-only diagnostics with equivalent policy/interval/step:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py diagnose normal 15 10
+
+The acceptance helper uses default policy/interval/step, so a non-default
+diagnostic invocation is needed to inspect that configuration.
+
 ### Sampled-status retry and outage behavior
 
 Sampled status uses a separate bounded retry slot, not the explicit terminal
@@ -410,11 +434,26 @@ network acknowledgment or interruption can repeat an event. Attempts are
 persisted before sending, so an interruption can consume a retry attempt.
 There is no exactly-once guarantee or infinite retry promise.
 
-The bounded ledger holds at most 4096 events including accepted and
-exhausted ones; it explicitly refuses new events at capacity rather than
-dropping history or forgetting deduplication. Review a retention/archive
-policy before reaching the limit; this increment does not automatically
-purge events. Diagnose includes exhausted IDs (at most 20) for repair.
+The ledger separates **active** and **retained** budgets: up to 4096
+pending/exhausted rows, and 8192 total rows including accepted events.
+Acceptance frees active headroom but never deletes the event or its exact
+canonical bytes. Duplicate IDs and conflicts are checked before both
+capacity limits, including accepted history. At either limit new admissions
+hold; a failed source page does not advance its cursor. No schema migration,
+archive move, compaction, deletion, expiry or tombstone is performed.
+The retained ceiling bounds logical event payload to at most 128 MiB
+(8192 × 16 KiB); actual SQLite/journal space may be larger. This is not a
+free-space guarantee. Rollback to the old 4096-total-row limit is
+dedup-safe but new admission may hold above that limit; do not delete
+history to work around it.
+
+Diagnostics expose active and retained remaining, effective admission
+headroom (minimum of the two), retention review at 75% retained usage,
+and the count of accepted rows at least 30 days old. Age is a planning
+signal, not permission to remove or archive a row. A separately reviewed
+archive/export and exact persistent dedup strategy is necessary before
+exceeding the retained ceiling. Diagnose includes exhausted IDs (at most
+20) for repair.
 After restoring provider health, explicitly retry an exhausted event by
 its original UUID; do not run a manual sender concurrently with systemd:
 
@@ -426,6 +465,25 @@ created automatically from status. Specifically, ADMISSION04's aggregate
 completion event. A fixture demonstrates the missing terminal path in
 CI; a real notification requires its correlated terminal evidence.
 Do not replay ADMISSION04 or fabricate a terminal event to test delivery.
+
+### Source cursor and lifecycle readiness
+
+The sender diagnostic includes a bounded local inventory of activated
+sources and their initial/current cursors. It reads the database without
+creating it or activating a source, and deliberately reports upstream
+freshness as `not_checked`. An activated local cursor is not proof that
+the current upstream stream is reachable, contiguous, fresh or eligible.
+The cursor inventory and explicit queue counters are separate read-only
+snapshots, not an atomic cross-component report. A missing source table
+or empty inventory reports not activated, not upstream unavailable.
+Continue using the sampler's separate read-only shadow audit for actual
+journal visibility and continuity.
+
+Combined isolated acceptance checks retained exact dedup, age planning,
+local source inventory and milestones; it does not change production
+state or contact a provider:
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-lifecycle
 
 ### Controller acceptance (after review and merge)
 

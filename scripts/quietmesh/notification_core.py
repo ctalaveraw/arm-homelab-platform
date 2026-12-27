@@ -16,7 +16,9 @@ from notification_provider import SEVERITIES, Presentation
 
 SCHEMA = "quietmesh.notification.v2"
 MAX_EVENT_BYTES = 16384
-MAX_EVENTS = 4096
+MAX_EVENTS = 4096  # Active pending + exhausted budget.
+MAX_RETAINED_EVENTS = 8192  # All rows; no deletion or ID retirement.
+RETENTION_REVIEW_SECONDS = 30 * 86400
 MAX_BATCH_EVENTS = 32
 MAX_ATTEMPTS = 6
 MAX_BURST_EVENTS = 4
@@ -29,6 +31,10 @@ class EventConflict(ValueError):
 
 class LedgerFull(ValueError):
     """A bounded ledger must be maintained before further admission."""
+
+
+class HistoryFull(LedgerFull):
+    """Full exact retained history; never purge IDs to make room."""
 
 PROFILES = ("concise", "detailed", "verbose", "json", "debug")
 REQUIRED = {
@@ -195,7 +201,9 @@ def insert_prepared(db, prepared, current, profile):
     if not db.in_transaction:
         raise ValueError("queue insertion requires transaction")
     result = {"created": 0, "duplicates": 0}
-    total = db.execute("SELECT count(*) FROM events").fetchone()[0]
+    total, active = db.execute(
+        "SELECT count(*), count(CASE WHEN status!='accepted' THEN 1 END) FROM events"
+    ).fetchone()
     for event, canonical in prepared:
         existing = db.execute("SELECT event FROM events WHERE id=?", (event["event_id"],)).fetchone()
         if existing:
@@ -203,12 +211,15 @@ def insert_prepared(db, prepared, current, profile):
                 raise EventConflict("event ID conflict")
             result["duplicates"] += 1
             continue
-        if total >= MAX_EVENTS:
-            raise LedgerFull("event ledger full")
+        if total >= MAX_RETAINED_EVENTS:
+            raise HistoryFull("retained history full")
+        if active >= MAX_EVENTS:
+            raise LedgerFull("active event ledger full")
         db.execute("INSERT INTO events VALUES (?,?,?,'pending',0,?,?,NULL,?)",
                    (event["event_id"], canonical, profile, current, current,
                     SEVERITIES.index(event["severity"])))
         total += 1
+        active += 1
         result["created"] += 1
     return result
 
@@ -310,7 +321,11 @@ def inspect(path, current=None):
         raise ValueError("invalid inspection time")
     health = {"ready": 0, "waiting": 0, "oldest_pending_age_seconds": None,
               "next_eligible_in_seconds": None, "ledger_capacity": MAX_EVENTS,
-              "ledger_remaining": MAX_EVENTS, "last_provider_acceptance_age_seconds": None}
+              "ledger_remaining": min(MAX_EVENTS, MAX_RETAINED_EVENTS),
+              "active_remaining": MAX_EVENTS, "retained_capacity": MAX_RETAINED_EVENTS,
+              "retained_remaining": MAX_RETAINED_EVENTS, "retention_review": "normal",
+              "accepted_older_than_30d": 0, "oldest_accepted_age_seconds": None,
+              "last_provider_acceptance_age_seconds": None}
     if not path.exists():
         result = {"pending": 0, "accepted": 0, "exhausted": 0, "initialized": False}
         return {**result, **health} if current is not None else result
@@ -326,13 +341,24 @@ def inspect(path, current=None):
         ready, oldest, next_at = db.execute(
             """SELECT count(CASE WHEN next_at<=? THEN 1 END),min(created_at),min(next_at)
                FROM events WHERE status='pending'""", (current,)).fetchone()
-        accepted_at = db.execute(
-            "SELECT max(accepted_at) FROM events WHERE status='accepted'").fetchone()[0]
+        accepted_at, oldest_accepted, aged = db.execute(
+            """SELECT max(accepted_at),min(accepted_at),
+                      count(CASE WHEN accepted_at<=? THEN 1 END)
+               FROM events WHERE status='accepted'""",
+            (current - RETENTION_REVIEW_SECONDS,)).fetchone()
+        active_remaining = max(0, MAX_EVENTS - result["pending"] - result["exhausted"])
+        retained_remaining = max(0, MAX_RETAINED_EVENTS - sum(counts.values()))
         health.update(
             ready=ready, waiting=result["pending"] - ready,
             oldest_pending_age_seconds=None if oldest is None else round(current - oldest),
             next_eligible_in_seconds=None if next_at is None else max(0, math.ceil(next_at - current)),
-            ledger_remaining=MAX_EVENTS - sum(counts.values()),
+            ledger_remaining=min(active_remaining, retained_remaining),
+            active_remaining=active_remaining,
+            retained_remaining=retained_remaining,
+            retention_review=("full" if retained_remaining == 0 else
+                              "review" if retained_remaining * 4 <= MAX_RETAINED_EVENTS else "normal"),
+            accepted_older_than_30d=aged,
+            oldest_accepted_age_seconds=None if oldest_accepted is None else round(current - oldest_accepted),
             last_provider_acceptance_age_seconds=None if accepted_at is None else round(current - accepted_at),
         )
         return {**result, **health}

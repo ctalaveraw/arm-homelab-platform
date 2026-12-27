@@ -273,6 +273,31 @@ class DeliveryFaultTests(unittest.TestCase):
         self.assertEqual(notify.core.dispatch_burst(self.queue, self.sent.append, lambda: NOW + 10, lambda: 0),
                          {"accepted": 1, "stop": "waiting"})
 
+    def test_active_and_retained_limits_preserve_exact_history(self):
+        first = admission_fixture()
+        second = dict(first, event_id=str(notify.uuid.uuid4()))
+        third = dict(first, event_id=str(notify.uuid.uuid4()))
+        with patch.object(notify.core, "MAX_EVENTS", 1), patch.object(notify.core, "MAX_RETAINED_EVENTS", 2):
+            notify.core.enqueue(self.queue, first, NOW)
+            with self.assertRaises(notify.core.LedgerFull):
+                notify.core.enqueue(self.queue, second, NOW)
+            notify.core.dispatch_one(self.queue, NOW, self.sent.append)
+            self.assertTrue(notify.core.enqueue(self.queue, second, NOW + 1))
+            self.assertFalse(notify.core.enqueue(self.queue, first, NOW + 1))
+            with self.assertRaises(notify.core.EventConflict):
+                notify.core.enqueue(self.queue, dict(first, summary="Changed"), NOW + 1)
+            notify.core.dispatch_one(self.queue, NOW + 1, self.sent.append)
+            with self.assertRaises(notify.core.HistoryFull):
+                notify.core.enqueue(self.queue, third, NOW + 2)
+            before = self.queue.read_bytes()
+            health = notify.core.inspect(self.queue, NOW + notify.core.RETENTION_REVIEW_SECONDS + 1)
+            self.assertEqual((health["accepted"], health["active_remaining"], health["ledger_remaining"]),
+                             (2, 1, 0))
+            self.assertEqual(health["retention_review"], "full")
+            self.assertEqual(health["accepted_older_than_30d"], 2)
+            self.assertEqual(self.queue.read_bytes(), before)
+            self.assertFalse(notify.core.enqueue(self.queue, second, NOW + 2))
+
     def test_explicit_ambiguous_send_keeps_id_and_retry_budget(self):
         event = admission_fixture()
         notify.core.enqueue(self.queue, event, NOW, "json")
