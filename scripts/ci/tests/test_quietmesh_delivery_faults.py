@@ -1,8 +1,13 @@
 """Delivery fault injection: all providers and state are local fixtures."""
 
+import io
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_quietmesh_notify import NOW, admission_fixture, notify, raw
@@ -312,6 +317,117 @@ class DeliveryFaultTests(unittest.TestCase):
         self.assertEqual(notify.core.dispatch_one(self.queue, NOW + 60, self.sent.append), "accepted")
         self.assertEqual(self.sent[0], self.sent[1])
         self.assertEqual(notify.core.inspect(self.queue)["accepted"], 1)
+
+
+class BoundedWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.presentation = {"title": "Fixture", "body": "Synthetic", "severity": "warning"}
+
+    def test_worker_secret_only_in_stdin_and_fixed_timeout(self):
+        token = "fixture-secret-not-real"
+        provider = notify.gotify.BoundedGotifyProvider("https://fixture.invalid", token)
+        with patch.object(notify.gotify.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            self.assertIsNone(provider.send(self.presentation))
+            command = run.call_args.args[0]
+            options = run.call_args.kwargs
+            self.assertEqual(command[-1], "--bounded-worker")
+            self.assertNotIn(token, repr(command))
+            self.assertEqual(json.loads(options["input"])["token"], token)
+            self.assertEqual(options["timeout"], 15)
+            self.assertLess(options["timeout"], notify.progress_state.MIN_DISPATCH_SECONDS)
+            self.assertEqual(options["stdout"], subprocess.DEVNULL)
+            self.assertEqual(options["stderr"], subprocess.DEVNULL)
+            self.assertEqual(run.call_count, 1)
+
+    def test_worker_nonzero_and_timeout_are_redacted(self):
+        provider = notify.gotify.BoundedGotifyProvider("https://fixture.invalid", "fixture-secret")
+        for failure in (subprocess.TimeoutExpired(["fixture-secret"], 15), OSError("fixture-secret")):
+            with (patch.object(notify.gotify.subprocess, "run", side_effect=failure) as run,
+                  self.assertRaisesRegex(notify.gotify.ProviderOutcomeUnknown, "^Gotify worker outcome unknown$")):
+                provider.send(self.presentation)
+            self.assertEqual(run.call_count, 1)
+        with (patch.object(notify.gotify.subprocess, "run", return_value=SimpleNamespace(returncode=1)),
+              self.assertRaises(notify.gotify.ProviderOutcomeUnknown)):
+            provider.send(self.presentation)
+
+    def test_real_subprocess_killed_on_timeout(self):
+        with self.assertRaises(notify.gotify.ProviderOutcomeUnknown):
+            notify.gotify._run_worker([sys.executable, "-IB", "-c", "import time; time.sleep(30)"],
+                                      b"fixture", 0.1)
+        notify.gotify._run_worker([sys.executable, "-IB", "-c", "pass"], b"", 5)
+
+    def test_worker_validates_and_maps_single_delivery(self):
+        request = {"origin": "https://fixture.invalid", "token": "synthetic",
+                   "presentation": self.presentation}
+        for value, expected in ((request, 0), (dict(request, unexpected=True), 1),
+                                (dict(request, presentation={}), 1)):
+            with (patch.object(notify.gotify.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(value).encode()))),
+                  patch.object(notify.gotify, "deliver") as deliver):
+                self.assertEqual(notify.gotify._worker(), expected)
+                if expected == 0:
+                    deliver.assert_called_once_with(request["origin"], request["token"],
+                                                    {"title": "Fixture", "message": "Synthetic", "priority": 6})
+                else:
+                    deliver.assert_not_called()
+
+    def test_oversized_envelope_never_spawns(self):
+        provider = notify.gotify.BoundedGotifyProvider("https://fixture.invalid", "synthetic")
+        with (patch.object(notify.gotify.subprocess, "run") as run, self.assertRaises(ValueError)):
+            provider.send(dict(self.presentation, body="x" * notify.gotify.MAX_WORKER_BYTES))
+        run.assert_not_called()
+
+
+class SharedSchedulerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state, self.sample, self.events, self.progress = (
+            self.root / item for item in ("state", "sample", "events", "progress"))
+        self.sent = []
+        self.provider = SimpleNamespace(send=self.sent.append)
+        notify.write_json(self.sample, notify.unavailable_sample(NOW), 0o640)
+
+    def cycle(self):
+        return notify._delivery_cycle(self.provider, None, "concise", "normal", 15, 0,
+                                      self.state, self.sample, self.events, lambda: NOW,
+                                      lambda: 0, progress_path=self.progress)
+
+    def test_priority_and_same_lock_held_at_progress_dispatch(self):
+        notify.core.enqueue(self.events, admission_fixture(), NOW)
+        def progress_dispatch(*args):
+            with self.assertRaises(notify.SenderBusy), notify.sender_lock(self.state):
+                self.fail("sender lock unexpectedly available")
+            return "accepted"
+        with patch.object(notify.progress_state, "dispatch_one", side_effect=progress_dispatch) as dispatch:
+            self.assertEqual(self.cycle(), "explicit_accepted")
+            self.assertEqual(self.cycle(), "sampled_accepted")
+            dispatch.assert_not_called()
+            self.assertEqual(self.cycle(), "accepted")
+            dispatch.assert_called_once()
+        self.assertEqual(len(self.sent), 2)
+
+    def test_waiting_explicit_and_pending_sample_do_not_dispatch_progress(self):
+        self.assertEqual(self.cycle(), "sampled_accepted")
+        notify.core.enqueue(self.events, admission_fixture(), NOW)
+        with self.assertRaises(TimeoutError):
+            notify.core.dispatch_one(self.events, NOW, lambda _: (_ for _ in ()).throw(TimeoutError()))
+        with patch.object(notify.progress_state, "dispatch_one") as dispatch:
+            self.assertEqual(self.cycle(), "explicit_pending")
+            self.events.unlink()
+            state = notify.read_json(self.state)
+            state["pending"] = {"fixture": True}
+            notify.write_json(self.state, state, 0o600)
+            with patch.object(notify, "reconcile", return_value=False):
+                self.assertEqual(self.cycle(), "sampled_pending")
+            dispatch.assert_not_called()
+
+    def test_busy_sender_never_dispatches(self):
+        with (notify.sender_lock(self.state),
+              patch.object(notify.progress_state, "dispatch_one") as dispatch,
+              self.assertRaises(notify.SenderBusy)):
+            self.cycle()
+        dispatch.assert_not_called()
 
 
 if __name__ == "__main__":
