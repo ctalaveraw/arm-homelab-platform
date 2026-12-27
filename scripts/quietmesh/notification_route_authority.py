@@ -228,14 +228,18 @@ class AuthoritySession:
                                                 review["plan_sha256"], approval_sha256)]
         return self._publish(_state(target, records), expected)
 
-    def bind(self, expected, resolve_credential):
+    def bind(self, expected, resolve_credential, *, control_guard=None):
         """Return a route that cannot outlive this lock session or authority head."""
         value = self._read()
         require(self._staging_clear())
         require(value is not None and value["authority_sha256"] == expected)
+        if control_guard is not None:
+            require(control_guard(expected) is True)
         identity = routing.route_identity(value["current"])
 
         def guard():
+            if control_guard is not None:
+                require(control_guard(expected) is True)
             current = self._read()
             require(self._staging_clear() and current is not None and current["authority_sha256"] == expected)
             return routing.route_identity(current["current"])["configuration_sha256"]

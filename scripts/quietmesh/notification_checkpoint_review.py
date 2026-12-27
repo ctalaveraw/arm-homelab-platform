@@ -74,11 +74,25 @@ def inspect(root, expected, rehearse=False):
     require(HEX.fullmatch(expected), "manifest_digest")
     manifest = backup.verify_bundle(root, expected, os.geteuid())
     mode = manifest.get("progress_mode")
-    require(set(manifest) == METADATA and mode in (runtime.ACTIVE, runtime.PAUSED)
+    has_route = manifest["schema"] == backup.BACKUP_V2
+    require(set(manifest) == METADATA | ({"route_authority"} if has_route else set())
+            and mode in (runtime.ACTIVE, runtime.PAUSED)
             and manifest["pair_restore_rehearsed"] is True
             and manifest["production_restore"] is False, "checkpoint_metadata")
     files = set(manifest["files"])
     required = FIXED | {"approvals/" + mode}
+    route = None
+    if has_route:
+        info = manifest["route_authority"]
+        require(isinstance(info, dict) and set(info) == {"authority_sha256", "generations", "sampled_state"}
+                and info["sampled_state"] in ("present", "not_initialized"), "route_metadata")
+        required.add(backup.ROUTE_FILE)
+        route = backup.validate_route_bytes(private_bytes(root, backup.ROUTE_FILE, 512 * 1024))
+        require(info["authority_sha256"] == route["authority_sha256"]
+                and type(info["generations"]) is int and info["generations"] == len(route["records"]), "route_identity")
+        if info["sampled_state"] == "present":
+            required.add(backup.SAMPLED_FILE)
+            backup.validate_sampled_bytes(private_bytes(root, backup.SAMPLED_FILE, backup.MAX_SAMPLED_BYTES))
     journals = files - required
     require(required <= files and all(name.startswith("terminal/journal/")
             and len(Path(name).parts) == 3 for name in journals)
@@ -132,12 +146,21 @@ def inspect(root, expected, rehearse=False):
                 require(hashlib.sha256(raw).hexdigest() == manifest["files"][key], "rehearsal_copy_changed")
                 backup.write_item(scratch, name, raw)
             require(archive.verify_pair(scratch, rehearse=True)["restore_rehearsed"], "restore_rehearsal")
+            if has_route:
+                for key in required & {backup.ROUTE_FILE, backup.SAMPLED_FILE}:
+                    raw = private_bytes(root, key, backup.MAX_FILE)
+                    require(backup.write_item(scratch, key, raw) == manifest["files"][key], "route_copy_changed")
+                backup.validate_route_bytes(private_bytes(scratch, backup.ROUTE_FILE, 512 * 1024))
+                if backup.SAMPLED_FILE in required:
+                    backup.validate_sampled_bytes(private_bytes(scratch, backup.SAMPLED_FILE, backup.MAX_SAMPLED_BYTES))
     # Recheck byte inventory after the logical reads and optional copy.
     require(backup.verify_bundle(root, expected, os.geteuid()) == manifest, "checkpoint_changed")
     return {"state": "offline_checkpoint_coherent", "manifest_sha256": expected,
             "terminal_cursor": position, "journal_records": len(ids),
             "paired_terminal_events": paired["paired_terminal_events"],
             "progress_mode": mode, "restore_rehearsed_here": rehearse,
+            "route_authority": manifest.get("route_authority"),
+            "external_route_pin_verified": False,
             "canonical_producer_schema_revalidated": False, "publication_fresh_now": False,
             "production_restore_authorized": False, "delivery_attempted": False}
 
@@ -160,6 +183,13 @@ def compare_generations(older, older_sha, newer, newer_sha):
             "generation_prefix_changed")
     old_manifest = backup.verify_bundle(older, older_sha, os.geteuid())
     new_manifest = backup.verify_bundle(newer, newer_sha, os.geteuid())
+    if first["route_authority"] is not None:
+        require(second["route_authority"] is not None, "generation_route_missing")
+        old_route = backup.validate_route_bytes(private_bytes(older, backup.ROUTE_FILE, 512 * 1024))
+        new_route = backup.validate_route_bytes(private_bytes(newer, backup.ROUTE_FILE, 512 * 1024))
+        require(new_route["records"][:len(old_route["records"])] == old_route["records"], "generation_route_regressed")
+        require(first["route_authority"]["sampled_state"] != "present"
+                or second["route_authority"]["sampled_state"] == "present", "generation_sampled_state_missing")
     for name, sha in old_manifest["files"].items():
         if name.startswith("terminal/journal/"):
             require(new_manifest["files"].get(name) == sha, "generation_journal_changed")
@@ -193,6 +223,7 @@ def compare_generations(older, older_sha, newer, newer_sha):
             "new_fences": len(new["fences"].keys() - old["fences"].keys()),
             "progress_baseline_changes": sum(old["baselines"].get(k) != v for k, v in new["baselines"].items()),
             "progress_mode_changed": old_mode != new_mode, "provider_state_after_newer_known": False,
+            "route_authority_before": first["route_authority"], "route_authority_after": second["route_authority"],
             "production_restore_authorized": False, "delivery_attempted": False}
 
 

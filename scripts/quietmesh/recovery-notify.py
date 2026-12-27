@@ -1163,7 +1163,7 @@ def _delivery_cycle_locked(provider, legacy_status_send, profile, policy, minute
 
 def routed_delivery_cycle(expected_authority, resolve_credential, profile, policy, minutes, milestone_percent,
                           state_path, sample_path, events_path, wall_clock, monotonic_clock,
-                          *, ingest=None, trusted_progress_dispatch=None):
+                          *, ingest=None, trusted_progress_dispatch=None, control_guard=None):
     """Dormant host integration seam; no CLI, default sender or unit invokes it.
 
     The host must provide authenticated admission and progress rechecks. Pass
@@ -1174,7 +1174,7 @@ def routed_delivery_cycle(expected_authority, resolve_credential, profile, polic
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
     with locked_authority(state_path, sender_lock) as authority:
-        provider = authority.bind(expected_authority, resolve_credential)
+        provider = authority.bind(expected_authority, resolve_credential, control_guard=control_guard)
         try:
             pending = read_json(state_path)["pending"]
         except FileNotFoundError:
