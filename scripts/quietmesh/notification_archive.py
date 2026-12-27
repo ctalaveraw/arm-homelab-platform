@@ -4,6 +4,7 @@ No live restore, pruning, provider access, or automatic snapshot scheduling.
 The archive is sensitive: it contains event bodies and evidence references.
 """
 import hashlib
+import json
 import math
 import os
 import re
@@ -17,9 +18,12 @@ from itertools import islice
 from pathlib import Path
 
 import notification_core as core
+import notification_progress as progress
+import notification_progress_state as progress_state
 import notification_source as sources
 
 SCHEMA = "quietmesh.notification.ledger-archive.v1"
+PROGRESS_SCHEMA = "quietmesh.notification.progress-archive.v1"
 MAX_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVES = 4
 MAX_SECONDS = 20
@@ -122,6 +126,73 @@ def logical_projection(db):
     return {"counts": counts, "source_count": source_count, "logical_sha256": digest.hexdigest()}
 
 
+def progress_projection(db):
+    """Hash every validated progress row, including retry/claim and suppression evidence."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    progress_state.schema_check(db, version)
+    require(db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",))
+    definitions = {name: " ".join(sql.split()) for name, sql in
+                   db.execute("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL")}
+    expected = {
+        "scopes": "CREATE TABLE scopes ( scope TEXT PRIMARY KEY, attempt_key TEXT NOT NULL, "
+                  "latest TEXT NOT NULL, prior TEXT, accepted TEXT, last_accepted_at REAL )",
+        "fences": "CREATE TABLE fences ( attempt_key TEXT PRIMARY KEY, source_receipt TEXT NOT NULL UNIQUE, "
+                  "receipt TEXT NOT NULL )",
+    }
+    if version >= 2:
+        expected["pending"] = ("CREATE TABLE pending ( scope TEXT PRIMARY KEY, observation TEXT NOT NULL, "
+                               "attempts INTEGER NOT NULL, next_at REAL NOT NULL, token TEXT, lease_until REAL )")
+    if version >= 3:
+        expected["retirements"] = ("CREATE TABLE retirements ( scope TEXT PRIMARY KEY, "
+                                   "source_receipt TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL )")
+    require(definitions == expected)
+    digest = hashlib.sha256(b"quietmesh.notification.progress-archive.v1\0")
+    counts = dict.fromkeys(("scopes", "fences", "pending", "retirements"), 0)
+
+    def add(kind, row):
+        digest.update(core.encode([kind, list(row)]).encode("utf-8") + b"\n")
+
+    add("schema", [version, sorted(definitions.items())])
+    latest_by_scope = {}
+    for row in db.execute("SELECT * FROM scopes ORDER BY scope"):
+        scope, attempt, *_ = row
+        latest, _, _, _ = progress_state.row_for(db, scope, attempt)
+        require(scope not in latest_by_scope)
+        latest_by_scope[scope] = latest
+        counts["scopes"] += 1
+        add("scope", row)
+    for row in db.execute("SELECT * FROM fences ORDER BY attempt_key"):
+        attempt, source_receipt, raw = row
+        require(isinstance(raw, str) and len(raw.encode("utf-8")) <= progress.MAX_BYTES)
+        receipt = progress_state.validate_fence(json.loads(raw))
+        require(core.encode(receipt) == raw and attempt == progress_state.key(receipt, progress_state.ATTEMPT_KEYS)
+                and source_receipt == progress_state.key(receipt, ("source", "receipt_id")))
+        counts["fences"] += 1
+        add("fence", row)
+    if version >= 2:
+        for row in db.execute("SELECT * FROM pending ORDER BY scope"):
+            scope, *raw = row
+            item, *_ = progress_state.pending_row(raw)
+            require(scope in latest_by_scope and scope == progress_state.key(item, progress.IDENTITY))
+            latest = latest_by_scope[scope]
+            require(item["sequence"] <= latest["sequence"]
+                    and (item == latest if item["sequence"] == latest["sequence"] else
+                         core.event_time(item["observed_at"]) < core.event_time(latest["observed_at"])))
+            counts["pending"] += 1
+            add("pending", row)
+    if version >= 3:
+        for row in db.execute("SELECT * FROM retirements ORDER BY scope"):
+            scope, source_receipt, raw = row
+            require(isinstance(raw, str) and len(raw.encode("utf-8")) <= progress.MAX_BYTES)
+            receipt = progress_state.validate_retirement(json.loads(raw))
+            require(core.encode(receipt) == raw and scope in latest_by_scope
+                    and source_receipt == progress_state.key(receipt, ("source", "receipt_id")))
+            progress_state.check_retirement(receipt, latest_by_scope[scope])
+            counts["retirements"] += 1
+            add("retirement", row)
+    return {"state_version": version, "counts": counts, "logical_sha256": digest.hexdigest()}
+
+
 def file_digest(path):
     private_path(path)
     with path.open("rb") as stream:
@@ -153,14 +224,24 @@ def copy_db(source, target, deadline):
     fsync_path(target)
 
 
-def project_path(path):
+def project_path(path, projection=logical_projection):
     with closing(open_readonly(path)) as db:
         db.execute("BEGIN")
-        return logical_projection(db)
+        return projection(db)
 
 
 def export_snapshot(source, root):
-    """Create a new, private verified archive; caller serializes provider attempts."""
+    """Create a new, private verified event archive; caller serializes provider attempts."""
+    return export_bundle(source, root, SCHEMA, "ledger", logical_projection)
+
+
+def export_progress(source, root):
+    """Explicit separate progress archive, no activation or production restore."""
+    progress_state.private_file(source)
+    return export_bundle(source, root, PROGRESS_SCHEMA, "progress", progress_projection)
+
+
+def export_bundle(source, root, schema, kind, projection):
     root.mkdir(mode=0o700, exist_ok=True)
     private_path(root, directory=True)
     require(len(list(islice(root.iterdir(), MAX_ARCHIVES))) < MAX_ARCHIVES)
@@ -168,13 +249,13 @@ def export_snapshot(source, root):
         db.execute("BEGIN")
         size = bounded_size(db)
         require(shutil.disk_usage(root).free >= size + 16 * 1024 * 1024)
-        before = logical_projection(db)
-        bundle = Path(tempfile.mkdtemp(prefix="ledger-", dir=root))
+        before = projection(db)
+        bundle = Path(tempfile.mkdtemp(prefix=kind + "-", dir=root))
         try:
-            snapshot = bundle / "ledger.sqlite3"
+            snapshot = bundle / (kind + ".sqlite3")
             copy_db(db, snapshot, time.monotonic() + MAX_SECONDS)
-            require(project_path(snapshot) == before)
-            manifest = {"schema": SCHEMA, **before, "bytes": snapshot.stat().st_size,
+            require(project_path(snapshot, projection) == before)
+            manifest = {"schema": schema, **before, "bytes": snapshot.stat().st_size,
                         "file_sha256": file_digest(snapshot)}
             fd = os.open(bundle / "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -190,30 +271,41 @@ def export_snapshot(source, root):
 
 
 def verify_archive(bundle, rehearse=False):
-    """Verify exact file + logical hashes; optional disposable SQLite restore."""
+    """Verify exact event file and logical hashes; optional disposable SQLite restore."""
+    return verify_bundle(bundle, rehearse, SCHEMA, "ledger", logical_projection)
+
+
+def verify_progress(bundle, rehearse=False):
+    """Verify the progress archive, preserving the exact schema and claim history."""
+    return verify_bundle(bundle, rehearse, PROGRESS_SCHEMA, "progress", progress_projection)
+
+
+def verify_bundle(bundle, rehearse, schema, kind, projection):
     private_path(bundle, directory=True)
-    require({p.name for p in islice(bundle.iterdir(), 3)} == {"ledger.sqlite3", "manifest.json"})
-    manifest_path, snapshot = bundle / "manifest.json", bundle / "ledger.sqlite3"
+    require({p.name for p in islice(bundle.iterdir(), 3)} == {kind + ".sqlite3", "manifest.json"})
+    manifest_path, snapshot = bundle / "manifest.json", bundle / (kind + ".sqlite3")
     private_path(manifest_path)
     require(manifest_path.stat().st_size <= 2048)
     manifest = manifest_path.read_text(encoding="utf-8")
     private_path(snapshot)
-    actual = {"schema": SCHEMA, **project_path(snapshot), "bytes": snapshot.stat().st_size,
+    logical = project_path(snapshot, projection)
+    actual = {"schema": schema, **logical, "bytes": snapshot.stat().st_size,
               "file_sha256": file_digest(snapshot)}
     require(manifest == core.encode(actual) + "\n")
     if rehearse:
         require(shutil.disk_usage(bundle.parent).free >= actual["bytes"] + 16 * 1024 * 1024)
         with tempfile.TemporaryDirectory(prefix="restore-test-", dir=bundle.parent) as scratch:
-            target = Path(scratch) / "ledger.sqlite3"
+            target = Path(scratch) / (kind + ".sqlite3")
             with closing(open_readonly(snapshot)) as db:
                 copy_db(db, target, time.monotonic() + MAX_SECONDS)
-            require(project_path(target) == {k: actual[k] for k in ("counts", "source_count", "logical_sha256")})
+            require(project_path(target, projection) == logical)
     return {"archive": bundle.name, **actual, "restore_rehearsed": rehearse,
             "production_restore": False, "pruned": False}
 
 
-def inspect(root):
+def inspect(root, kind="ledger"):
     """Read-only archive presence, not content validation or backup availability."""
+    require(kind in ("ledger", "progress"))
     result = {"state": "not_initialized", "capacity": MAX_ARCHIVES, "complete_candidates": 0,
               "other_entries": 0, "content_verified": False}
     try:
@@ -229,9 +321,9 @@ def inspect(root):
         for entry in entries:
             try:
                 private_path(entry, directory=True)
-                require(re.fullmatch(r"ledger-[a-z0-9_]{8}", entry.name))
-                require({p.name for p in islice(entry.iterdir(), 3)} == {"ledger.sqlite3", "manifest.json"})
-                private_path(entry / "ledger.sqlite3")
+                require(re.fullmatch(kind + r"-[a-z0-9_]{8}", entry.name))
+                require({p.name for p in islice(entry.iterdir(), 3)} == {kind + ".sqlite3", "manifest.json"})
+                private_path(entry / (kind + ".sqlite3"))
                 private_path(entry / "manifest.json")
                 result["complete_candidates"] += 1
             except (OSError, ValueError):

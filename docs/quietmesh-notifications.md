@@ -994,8 +994,8 @@ Limits: 256 retained scopes, 256 terminal fences and a 32 MiB database cap;
 capacity exhaustion fails closed without pruning. State is private (0600
 and single link on POSIX); caller must use a private directory. No automatic
 archive/purge, compaction, phase retirement or production restore is supplied.
-The existing explicit ledger archive does not cover this separately reserved
-database; a reviewed backup/restore policy is required before live routing.
+The explicit event ledger archive remains separate from this progress database.
+A reviewed backup/restore policy is required before live routing.
 
 ### Durable pending progress and retry (isolated, not routed)
 
@@ -1035,3 +1035,49 @@ Diagnostics include pending, retry-budget-exhausted, and fenced pending
 counts. The existing `--test-progress-state` acceptance now includes
 coalescing, claim and retry settlement in a disposable database. No production
 progress store, provider, source, timer or recovery operation is activated.
+
+### Explicit phase retirement and separate progress archive
+
+A trusted future producer can explicitly retire one scope (source, operation,
+correlation, attempt, phase and unit) using an immutable receipt containing
+that exact identity, latest sequence, SHA-256 of canonical latest observation,
+receipt ID and occurrence timestamp. The receipt must match the stored latest
+observation and not precede it. Exact replay is idempotent; a different
+receipt, reused receipt ID within the source, unknown scope or wrong digest
+holds. This is phase-level suppression only: other phases/units, and new
+attempts, remain independent. A count reaching 100% or arrival of a new phase
+does not imply retirement or operation completion. An authenticated adapter
+must explicitly authorize the assertion. Retirement blocks further observation
+mutation, queue claims and provider-acceptance settlement; outstanding claim
+evidence remains retained, not rearmed or purged. An already-started remote
+request cannot be retracted. Maximum 256 retirement receipts, no implicit reopen.
+
+Private schema v3 adds the retirement table, migrating v1/v2 only on explicit
+mutation, while diagnostics and archive export can read legacy state without
+migration. Older code holds on v3; preserve populated state before rollback.
+
+Progress archives use a separate private `sender/progress-archives` root,
+four-bundle capacity, bounded consistent SQLite backup, canonical logical
+digest over schema, observations, accepted baselines, pending retry/claim
+metadata, terminal fences and retirement receipts, plus an exact file hash.
+The receipt and claim history is sensitive. The restore rehearsal runs only
+against a disposable database; it does not automatically restore, rearm, purge
+or activate any production state. The archive contains the exact saved claims
+and tokens; future production restoration requires reviewed replay/fencing,
+clock and ambiguous-provider-acceptance reconciliation. A same-mount archive
+is not an off-mount backup. Do not send archive bytes into chat.
+
+When an actual progress database exists (not during the current isolated
+rollout), the operator can explicitly export or verify under the same sender
+identity and private mounted state boundary used for the existing event
+ledger archive:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py progress-archive-export
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py progress-archive-verify progress-XXXXXXXX
+
+Use the returned archive name, not the placeholder. The diagnostics report
+redacted progress archive inventory only, not content verification. The
+existing `--test-progress-state` acceptance now rehearses retirement and
+progress archive/restore in the disposable fixture. No production archive or
+progress store is created by deployment. Future actual producer and provider
+integration remain gated; no timer/provider or sampled policy change here.

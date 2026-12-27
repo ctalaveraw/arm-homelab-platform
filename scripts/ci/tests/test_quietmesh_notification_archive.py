@@ -6,6 +6,8 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+from test_quietmesh_notification_progress import observation
+from test_quietmesh_notification_progress_state import receipt
 from test_quietmesh_notification_receipts import stamp
 from test_quietmesh_notification_source import SOURCE, STREAM, live, page
 from test_quietmesh_notify import NOW, notify
@@ -84,3 +86,88 @@ class ArchiveTests(unittest.TestCase):
             db.commit()
         with self.assertRaises(ValueError):
             archive.verify_archive(bundle)
+
+class ProgressArchiveTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "progress.sqlite3"
+        self.archives = self.root / "progress-archives"
+        self.state = notify.progress_state
+        self.first = observation()
+        self.latest = observation(30, 2, NOW)
+        self.state.record(self.path, self.first, NOW - 60)
+        self.state.record_acceptance(self.path, self.first, NOW - 60, NOW)
+        self.state.queue(self.path, self.latest, NOW, milestone_percent=10)
+        self.claim = self.state.claim(self.path, NOW, milestone_percent=10)
+        other = dict(self.latest, phase="verify")
+        self.state.queue(self.path, other, NOW)
+        retirement = {**{field: other[field] for field in notify.progress.IDENTITY},
+                      "sequence": other["sequence"], "observation_sha256": self.state.observation_digest(other),
+                      "receipt_id": "fixture-phase", "occurred_at": stamp(NOW)}
+        self.state.retire_scope(self.path, retirement, NOW)
+        fenced = dict(self.latest, operation_id="terminal")
+        self.state.queue(self.path, fenced, NOW)
+        self.state.fence_attempt(self.path, receipt(fenced), NOW)
+
+    def test_exact_restore_preserves_pending_claim_retirements_and_fences(self):
+        before = self.path.read_bytes()
+        saved = archive.export_progress(self.path, self.archives)
+        bundle = self.archives / saved["archive"]
+        self.assertEqual(saved["counts"], {"scopes": 3, "fences": 1, "pending": 3, "retirements": 1})
+        self.assertEqual(archive.inspect(self.archives, "progress")["complete_candidates"], 1)
+        self.assertTrue(archive.verify_progress(bundle, rehearse=True)["restore_rehearsed"])
+        restored = self.root / "restore-only.sqlite3"
+        shutil.copyfile(bundle / "progress.sqlite3", restored)
+        restored.chmod(0o600)
+        self.assertTrue(self.state.settle(restored, self.latest, self.claim["token"], NOW + 1, True))
+        self.assertIsNone(self.state.claim(restored, NOW + 60))
+        self.assertEqual(self.state.inspect(restored)["retired_pending_scopes"], 1)
+        self.assertEqual(self.state.inspect(restored)["fenced_pending_scopes"], 1)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_corrupt_pending_refuses_archive(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE pending SET attempts=99")
+            db.commit()
+        with self.assertRaises(ValueError):
+            archive.export_progress(self.path, self.archives)
+        self.assertEqual(list(self.archives.iterdir()), [])
+
+    def test_invalid_retirement_and_missing_state_fail_closed(self):
+        absent_root = self.root / "absent-archives"
+        with self.assertRaises(ValueError):
+            archive.export_progress(self.root / "absent.sqlite3", absent_root)
+        self.assertFalse(absent_root.exists())
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE retirements SET source_receipt='invalid'")
+            db.commit()
+        with self.assertRaises(ValueError):
+            archive.export_progress(self.path, self.archives)
+        self.assertEqual(list(self.archives.iterdir()), [])
+
+    def test_changed_archive_refuses_verification_and_wrong_kind(self):
+        saved = archive.export_progress(self.path, self.archives)
+        bundle = self.archives / saved["archive"]
+        with self.assertRaises(ValueError):
+            archive.verify_archive(bundle)
+        with closing(sqlite3.connect(bundle / "progress.sqlite3")) as db:
+            db.execute("UPDATE pending SET next_at=next_at+1")
+            db.commit()
+        with self.assertRaises(ValueError):
+            archive.verify_progress(bundle)
+
+    def test_legacy_export_does_not_migrate_source(self):
+        legacy = self.root / "legacy.sqlite3"
+        self.state.queue(legacy, self.first, NOW)
+        with closing(sqlite3.connect(legacy)) as db:
+            db.execute("DROP TABLE retirements")
+            db.execute("PRAGMA user_version=2")
+            db.commit()
+        before = legacy.read_bytes()
+        saved = archive.export_progress(legacy, self.archives)
+        self.assertEqual(saved["state_version"], 2)
+        self.assertTrue(archive.verify_progress(self.archives / saved["archive"], rehearse=True)["restore_rehearsed"])
+        self.assertEqual(legacy.read_bytes(), before)
+        self.assertEqual(self.state.inspect(legacy)["state"], "legacy")
