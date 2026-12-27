@@ -80,7 +80,11 @@
       loop: [quietmesh-eligible-source.service, quietmesh-eligible-source.timer]
     - name: Validate publisher units
       ansible.builtin.command:
-        argv: [/usr/bin/systemd-analyze, verify, /etc/systemd/system/quietmesh-eligible-source.service, /etc/systemd/system/quietmesh-eligible-source.timer]
+        argv:
+          - /usr/bin/systemd-analyze
+          - verify
+          - /etc/systemd/system/quietmesh-eligible-source.service
+          - /etc/systemd/system/quietmesh-eligible-source.timer
       changed_when: false
     - name: Start bounded heartbeat publisher once
       ansible.builtin.systemd_service:
@@ -112,7 +116,11 @@
       loop: [quietmesh-eligible-consume.service, quietmesh-eligible-consume.timer]
     - name: Validate cursor admission units
       ansible.builtin.command:
-        argv: [/usr/bin/systemd-analyze, verify, /etc/systemd/system/quietmesh-eligible-consume.service, /etc/systemd/system/quietmesh-eligible-consume.timer]
+        argv:
+          - /usr/bin/systemd-analyze
+          - verify
+          - /etc/systemd/system/quietmesh-eligible-consume.service
+          - /etc/systemd/system/quietmesh-eligible-consume.timer
       changed_when: false
     - name: Reload installed units without activating cursor
       ansible.builtin.systemd_service:
