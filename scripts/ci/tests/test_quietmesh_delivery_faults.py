@@ -192,6 +192,87 @@ class DeliveryFaultTests(unittest.TestCase):
         notify.core.dispatch_one(self.queue, NOW + 70, self.sent.append)
         self.assertEqual(notify.core.inspect(self.queue, NOW + 80)["last_provider_acceptance_age_seconds"], 10)
 
+    def test_neutral_pending_survives_rollback_and_lost_ack(self):
+        self.write_sample(NOW)
+        with self.assertRaises(TimeoutError):
+            notify.reconcile(self.state, self.sample, NOW, lambda _: (_ for _ in ()).throw(TimeoutError()))
+        before = notify.read_json(self.state)
+        pending = before["pending"]
+        self.assertEqual(notify.pending_format(pending), "neutral")
+        self.assertNotIn("payload", pending)
+        self.assertNotIn("message", pending)
+        expected = notify.gotify.payload(pending["presentation"])
+        self.assertEqual(notify.prepare_gotify_rollback(self.state), "converted")
+        migrated = notify.read_json(self.state)
+        self.assertEqual(migrated["pending"]["payload"], expected)
+        self.assertEqual(migrated["pending"]["attempts"], pending["attempts"])
+        self.assertEqual(migrated["pending"]["next_at"], pending["next_at"])
+        self.assertEqual(migrated["last"], before["last"])
+        self.assertEqual(notify.prepare_gotify_rollback(self.state), "already_legacy")
+        snapshot = self.state.read_bytes()
+        with self.assertRaises(ValueError):
+            notify.reconcile(self.state, self.sample, NOW + 60, self.sent.append)
+        self.assertEqual(self.state.read_bytes(), snapshot)
+        self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 60,
+                                         lambda _: self.fail("neutral path used"), legacy_send=self.sent.append))
+        self.assertEqual(self.sent, [expected])
+
+    def test_mixed_invalid_pending_and_oversize_hold_without_writes(self):
+        self.write_sample(NOW)
+        with self.assertRaises(TimeoutError):
+            notify.reconcile(self.state, self.sample, NOW, lambda _: (_ for _ in ()).throw(TimeoutError()))
+        state = notify.read_json(self.state)
+        state["pending"]["message"] = "mixed format"
+        notify.write_json(self.state, state, 0o600)
+        before = self.state.read_bytes()
+        with self.assertRaises(ValueError):
+            notify.reconcile(self.state, self.sample, NOW + 60, self.sent.append)
+        self.assertEqual(self.state.read_bytes(), before)
+        with self.assertRaises(ValueError):
+            notify.prepare_gotify_rollback(self.state)
+        with self.assertRaises(ValueError):
+            notify.write_json(self.state, {"x": "x" * notify.MAX_STATUS_BYTES}, 0o600)
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(self.sent, [])
+
+    def enqueue_burst(self, n):
+        events = []
+        for index in range(n):
+            event = admission_fixture()
+            event["event_id"] = str(notify.uuid.uuid4())
+            event["operation_id"] = f"fixture-{index}"
+            event["severity"] = "critical" if index == n - 1 else "info"
+            notify.core.enqueue(self.queue, event, NOW + index)
+            events.append(event)
+        return events
+
+    def test_burst_priority_limit_and_exact_retained_backlog(self):
+        self.enqueue_burst(6)
+        report = notify.core.dispatch_burst(self.queue, self.sent.append, lambda: NOW + 10, lambda: 0)
+        self.assertEqual(report, {"accepted": 4, "stop": "event_limit"})
+        self.assertEqual(self.sent[0]["severity"], "critical")
+        self.assertEqual(notify.core.inspect(self.queue)["pending"], 2)
+        report = notify.core.dispatch_burst(self.queue, self.sent.append, lambda: NOW + 10, lambda: 0)
+        self.assertEqual(report, {"accepted": 2, "stop": "empty"})
+        self.assertEqual(notify.core.inspect(self.queue)["accepted"], 6)
+
+    def test_burst_time_budget_and_failure_preserve_prior_acceptance(self):
+        self.enqueue_burst(4)
+        ticks = iter([0, 15])
+        report = notify.core.dispatch_burst(self.queue, self.sent.append, lambda: NOW + 10, lambda: next(ticks))
+        self.assertEqual(report, {"accepted": 1, "stop": "time_budget"})
+        def accept_then_fail(presentation):
+            if len(self.sent) == 2:
+                raise TimeoutError("ambiguous provider")
+            self.sent.append(presentation)
+        with self.assertRaises(TimeoutError):
+            notify.core.dispatch_burst(self.queue, accept_then_fail, lambda: NOW + 10, lambda: 0)
+        health = notify.core.inspect(self.queue, NOW + 10)
+        self.assertEqual((health["accepted"], health["pending"], health["ready"], health["waiting"]),
+                         (2, 2, 1, 1))
+        self.assertEqual(notify.core.dispatch_burst(self.queue, self.sent.append, lambda: NOW + 10, lambda: 0),
+                         {"accepted": 1, "stop": "waiting"})
+
     def test_explicit_ambiguous_send_keeps_id_and_retry_budget(self):
         event = admission_fixture()
         notify.core.enqueue(self.queue, event, NOW, "json")

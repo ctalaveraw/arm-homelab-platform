@@ -64,7 +64,7 @@ class SamplePolicyTests(unittest.TestCase):
         self.assertFalse(notify.reconcile(self.state, self.sample, NOW + 2, self.sent.append, policy="debug"))
         self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 61, self.sent.append, policy="debug"))
         self.assertEqual(len(self.sent), 2)
-        self.assertIn("+2 since last delivered status", self.sent[-1]["message"])
+        self.assertIn("+2 since last delivered status", self.sent[-1]["body"])
         self.assertFalse(self.queue.exists())
 
     def test_reverted_observation_cancels_undelivered_routine(self):
@@ -86,7 +86,7 @@ class SamplePolicyTests(unittest.TestCase):
 
     def test_important_pending_preserved_in_quiet(self):
         self.fail_send(hold=1)
-        pending = notify.read_json(self.state)["pending"]["payload"]
+        pending = notify.read_json(self.state)["pending"]["presentation"]
         self.write_sample(NOW + 2, 2, hold=1)
         self.assertFalse(notify.reconcile(self.state, self.sample, NOW + 2, self.sent.append, policy="quiet"))
         self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 61, self.sent.append, policy="quiet"))
@@ -98,7 +98,7 @@ class SamplePolicyTests(unittest.TestCase):
         self.assertFalse(notify.reconcile(self.state, self.sample, NOW + 1799, self.sent.append, minutes=30))
         self.write_sample(NOW + 1800, 3)
         self.assertTrue(notify.reconcile(self.state, self.sample, NOW + 1800, self.sent.append, minutes=30))
-        self.assertIn("+3 since last delivered status", self.sent[-1]["message"])
+        self.assertIn("+3 since last delivered status", self.sent[-1]["body"])
         self.assertEqual(notify.read_json(self.state)["last_sent_at"], NOW + 1800)
 
 

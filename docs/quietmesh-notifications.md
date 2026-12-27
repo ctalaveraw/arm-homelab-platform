@@ -337,19 +337,49 @@ acceptance semantics remain unchanged. Only the sender reads the existing
 systemd credentials. No provider configuration, new service or schema
 migration is introduced.
 
-The v1 sampled-status renderer now emits a neutral presentation before
-serializing to the existing Gotify-shaped pending state. The separate
-`send_legacy_sample` compatibility path deliberately preserves existing
-pending payloads byte-for-byte (including the historical priority 5)
-and permits rollback without discarding pending state. This increment
-does not make that legacy persistence format multi-provider; its migration
-is a later, separately reviewed step. New adapters can implement the
-neutral explicit-event interface without implementing the legacy path.
+### Neutral sampled persistence and bounded urgent drain
 
-Offline controller acceptance (no credentials, provider requests, production
-event admission or phone interaction):
+New sampled pending entries persist the neutral presentation
+(`title`, `body`, `severity`) alongside the existing event, observation
+and retry metadata, without duplicating a Gotify payload/message. Both
+new sampled and explicit delivery now use the same provider interface.
+Existing payload-shaped and older message-only pending entries continue
+to use the dedicated Gotify compatibility callback, preserving the original
+wire content (including historical priority 5), attempt count and backoff.
+The reader refuses mixed or invalid pending formats before transport;
+an oversized state write is rejected before replacing the previous file.
+No blanket migration, reset or re-render of already-pending entries occurs.
 
-    sudo bash scripts/quietmesh/notify-accept.sh --test-provider
+**Rollback:** versions before this wave cannot read a neutral pending
+presentation. A normal rollout needs no action. If rolling back while
+a neutral status is pending, pause the send timer and wait for the sender
+to become inactive (or failed); the following operator-only command checks
+that both are paused and converts only that pending presentation back into
+the exact Gotify-compatible format under the same exclusive sender lock:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py prepare-gotify-rollback
+
+Do not resume the timer until the older program is installed. Do not use
+this command during routine operation. If conversion would exceed the
+bounded old state size it fails without replacing the file; do not delete
+the state or downgrade until the pending entry is resolved. The accepted
+baseline, retry budget, explicit SQLite ledger and source cursor are
+unchanged. This compatibility conversion is not provider delivery.
+
+Each sender tick now drains up to four eligible explicit urgent events,
+highest severity first, with a 15-second monotonic window for starting
+additional attempts. The first failure ends the tick; accepted predecessors
+are already durably committed, failed entries retain backoff and untouched
+events remain ready for the next tick. This is a start window, not a
+guarantee on the duration of an in-flight call; the existing systemd
+40-second service timeout and bounded provider I/O remain. A tick with
+any urgent acceptance defers sampled progress until a subsequent tick,
+as before. No timer frequency changes or parallel provider calls.
+
+Offline combined controller acceptance (temporary state, no credentials,
+network, production admission or phone interaction):
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-wave
 
 ### Trust boundary and delivery guarantees
 
@@ -371,8 +401,8 @@ reusing it with different content fails. Two different event IDs for one
 operation are not deduplicated against each other. The profile is selected
 at first admission. Events are persisted in the sender-only
 `events-v2.sqlite3` file on the state mount. All explicit events bypass
-normal/quiet routine gates; higher severity eligible events first, one
-per send invocation. Failed attempts back off (60, 120, 240, 480, 900
+normal/quiet routine gates; higher severity eligible events first, bounded bursts of up to four
+per send invocation (see the start-window and failure rules above). Failed attempts back off (60, 120, 240, 480, 900
 seconds before the remaining attempts; maximum six attempts), allowing
 other eligible events to proceed. Exhaustion is retained in the ledger, not
 silently deleted. A provider acceptance is not a phone receipt; ambiguous

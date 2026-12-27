@@ -12,13 +12,15 @@ import sqlite3
 import uuid
 from collections.abc import Callable
 
-from notification_provider import Presentation
+from notification_provider import SEVERITIES, Presentation
 
 SCHEMA = "quietmesh.notification.v2"
 MAX_EVENT_BYTES = 16384
 MAX_EVENTS = 4096
 MAX_BATCH_EVENTS = 32
 MAX_ATTEMPTS = 6
+MAX_BURST_EVENTS = 4
+BURST_START_WINDOW_SECONDS = 15
 
 
 class EventConflict(ValueError):
@@ -29,7 +31,6 @@ class LedgerFull(ValueError):
     """A bounded ledger must be maintained before further admission."""
 
 PROFILES = ("concise", "detailed", "verbose", "json", "debug")
-SEVERITIES = ("debug", "info", "warning", "error", "critical")
 REQUIRED = {
     "schema", "event_id", "operation_id", "correlation_id", "source", "subject",
     "service", "type", "kind", "state", "verification", "severity", "headline",
@@ -265,6 +266,25 @@ def dispatch_one(path, current, send: Callable[[Presentation], None]):
         return "accepted"
     finally:
         db.close()
+
+
+def dispatch_burst(path, send: Callable[[Presentation], None], wall_clock, monotonic_clock):
+    """Drain a small urgent burst without sleeping or retrying a failed send.
+
+    Each acceptance is committed independently. The monotonic window limits
+    starting additional attempts, not an already-running provider call.
+    An exception stops this tick; prior acceptances remain committed.
+    """
+    deadline = monotonic_clock() + BURST_START_WINDOW_SECONDS
+    accepted = 0
+    while accepted < MAX_BURST_EVENTS:
+        if accepted and monotonic_clock() >= deadline:
+            return {"accepted": accepted, "stop": "time_budget"}
+        outcome = dispatch_one(path, wall_clock(), send)
+        if outcome != "accepted":
+            return {"accepted": accepted, "stop": outcome}
+        accepted += 1
+    return {"accepted": accepted, "stop": "event_limit"}
 
 
 def retry_exhausted(path, event_id, current):

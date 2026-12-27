@@ -69,10 +69,10 @@ class NotifyTests(unittest.TestCase):
             next_data["phases"]["capture_admission_required"] = 22
             notify.write_json(sample, next_data, 0o640)
             self.assertTrue(notify.reconcile(state, sample, NOW + 61, sent.append))
-            self.assertIn("Census needed: 0", sent[-1]["message"])
-            self.assertIn("No capture or release authorized", sent[-1]["message"])
+            self.assertIn("Census needed: 0", sent[-1]["body"])
+            self.assertIn("No capture or release authorized", sent[-1]["body"])
             self.assertTrue(notify.reconcile(state, sample, NOW + 301, sent.append))
-            self.assertIn("unavailable", sent[-1]["message"])
+            self.assertIn("unavailable", sent[-1]["body"])
             self.assertFalse(notify.reconcile(state, sample, NOW + 302, sent.append))
 
     def test_profiles_and_delta(self):
@@ -122,7 +122,7 @@ class NotifyTests(unittest.TestCase):
                 "message": "legacy pending", "value": value,
             }}, 0o600)
             sent = []
-            notify.reconcile(state, sample, NOW, sent.append)
+            notify.reconcile(state, sample, NOW, sent.append, legacy_send=sent.append)
             self.assertEqual(sent[0]["message"], "legacy pending")
             self.assertEqual(len(sent), 1)
             data["phases"]["historical_byte_match"] += 1
@@ -130,7 +130,7 @@ class NotifyTests(unittest.TestCase):
             notify.write_json(sample, data, 0o640)
             with self.assertRaises(OSError):
                 notify.reconcile(state, sample, NOW, lambda _: (_ for _ in ()).throw(OSError()), policy="debug")
-            pending = notify.read_json(state)["pending"]["payload"]
+            pending = notify.read_json(state)["pending"]["presentation"]
             notify.reconcile(state, sample, NOW + 60, sent.append, "verbose")
             self.assertEqual(sent[-1], pending)
             self.assertEqual(len(sent), 2)
@@ -166,13 +166,13 @@ class NotifyTests(unittest.TestCase):
                 data[key] = notify.dt.datetime.fromtimestamp(later, notify.dt.timezone.utc).isoformat()
             notify.write_json(sample, data, 0o640)
             self.assertTrue(notify.reconcile(state, sample, later, sent.append))
-            self.assertIn("+2 since last delivered status", sent[-1]["message"])
+            self.assertIn("+2 since last delivered status", sent[-1]["body"])
             self.assertEqual(notify.read_json(state)["last_sent_at"], later)
             self.assertEqual(len(sent), 2)
             data["jobs"]["pve"]["hold"] = 1
             notify.write_json(sample, data, 0o640)
             self.assertTrue(notify.reconcile(state, sample, later + 1, sent.append, policy="quiet"))
-            self.assertEqual(sent[-1]["priority"], 6)
+            self.assertEqual(sent[-1]["severity"], "warning")
 
     def test_capacity_and_generic_rendering(self):
         fixture = raw()
@@ -415,6 +415,49 @@ class ExplicitEventTests(unittest.TestCase):
             reconcile.assert_not_called()
         self.assertEqual(self.core.inspect(self.queue)["accepted"], 1)
 
+    def test_alternate_provider_cycle_delivers_sample_without_legacy_callback(self):
+        state, sample = self.root / "state", self.root / "sample"
+        notify.write_json(sample, notify.projection(raw(), NOW), 0o640)
+        class MemoryProvider:
+            def __init__(self):
+                self.accepted = []
+
+            def send(self, presentation):
+                self.accepted.append(presentation)
+
+        provider = MemoryProvider()
+        with (
+            patch.object(notify, "EVENTS", self.queue),
+            patch.object(notify, "STATE", state),
+            patch.object(notify, "SAMPLE", sample),
+            patch.object(notify, "now", return_value=NOW),
+            patch.dict(notify.os.environ, {}, clear=True),
+            patch.object(notify.gotify, "deliver") as deliver,
+        ):
+            notify.delivery_cycle(provider)
+            self.assertEqual(len(provider.accepted), 1)
+            self.assertIn("Census needed", provider.accepted[0]["body"])
+            self.assertEqual(set(provider.accepted[0]), {"title", "body", "severity"})
+            self.assertIsNone(notify.read_json(state)["pending"])
+            self.assertFalse(self.queue.exists())
+            deliver.assert_not_called()
+
+    def test_rollback_requires_inactive_timer_and_sender(self):
+        with patch.object(notify.subprocess, "run") as run:
+            run.return_value.stdout = "active\n"
+            with self.assertRaises(ValueError):
+                notify.require_sender_paused()
+            self.assertEqual(run.call_count, 1)
+            run.reset_mock()
+            run.side_effect = [type("Result", (), {"stdout": "inactive\n"})(),
+                               type("Result", (), {"stdout": "activating\n"})()]
+            with self.assertRaises(ValueError):
+                notify.require_sender_paused()
+            self.assertEqual(run.call_count, 2)
+            run.side_effect = None
+            run.return_value.stdout = "inactive\n"
+            notify.require_sender_paused()
+
     def test_gotify_failed_acceptance_preserves_explicit_retry_budget(self):
         self.core.enqueue(self.queue, admission_fixture(), NOW)
         provider = notify.gotify.GotifyProvider("https://fixture.invalid", "synthetic")
@@ -451,7 +494,7 @@ class ExplicitEventTests(unittest.TestCase):
         self.assertFalse(self.queue.exists())
         notify.reconcile(state, sample, NOW + 400, sent.append)
         self.assertEqual(len(sent), 2)
-        self.assertIn("unavailable", sent[-1]["message"])
+        self.assertIn("unavailable", sent[-1]["body"])
 
     def test_aggregate_admission_change_is_not_terminal(self):
         data = notify.projection(raw(), NOW)

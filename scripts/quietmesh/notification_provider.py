@@ -2,6 +2,8 @@
 
 from typing import Protocol, TypedDict
 
+SEVERITIES = ("debug", "info", "warning", "error", "critical")
+
 
 class Presentation(TypedDict):
     """Rendered content and semantic severity, not a transport wire format."""
@@ -9,6 +11,16 @@ class Presentation(TypedDict):
     title: str
     body: str
     severity: str
+
+
+def validate_presentation(value):
+    """Validate persisted neutral content before attempting transport."""
+    if (not isinstance(value, dict) or set(value) != {"title", "body", "severity"}
+            or not isinstance(value["title"], str) or not value["title"]
+            or not isinstance(value["body"], str) or not value["body"]
+            or value["severity"] not in SEVERITIES):
+        raise ValueError("invalid notification presentation")
+    return value
 
 
 class DeliveryProvider(Protocol):
