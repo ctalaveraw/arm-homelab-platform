@@ -22,6 +22,7 @@ import notification_core as core
 import notification_progress_runtime as runtime
 import notification_progress_state as progress
 import notification_source as sources
+import notification_storage_layout as storage_layout
 import notification_trusted_source as trusted
 
 BASE = Path("/srv/storage/state/services/quietmesh-notify/sender")
@@ -74,6 +75,7 @@ def target_root(mount, expected_uuid, create=True):
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022)
     require(mount_uuid(mount) == expected_uuid and mount_uuid(Path("/srv/storage/state")) != expected_uuid
             and mount.stat().st_dev != BASE.stat().st_dev)
+    storage_layout.review_target(mount, expected_uuid, (Path("/"), BASE, APPROVAL, TERMINAL, ELIGIBLE))
     destination = mount / "quietmesh-notify"
     if create:
         destination.mkdir(mode=0o700, exist_ok=True)

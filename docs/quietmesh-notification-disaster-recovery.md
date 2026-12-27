@@ -44,9 +44,12 @@ checkpoint, and does not change production. Do not remove the original.
 
 After the storage and parent workstreams clear maintenance, select an existing
 mounted root-controlled independent filesystem under /mnt or /srv/backup. It
-must have a different device and UUID from the notification state mount, with
+must have a different device and UUID and disjoint visible block ancestry from
+the controller root, sender state, approvals and producer roots, with
 private or encrypted storage appropriate to the payload. GitOps installs the
-component; backups are **data**, never Git objects. This playbook cannot mount
+component; backups are **data**, never Git objects. Separate LVs on the same
+PV are not independent. Unresolved or unsupported block/filesystem topology
+holds; a passing review does not prove distinct physical enclosures. This playbook cannot mount
 or format storage and does not enable the timer by default.
 
     ansible-playbook -K ansible/playbooks/quietmesh-notify-backup.yml \
