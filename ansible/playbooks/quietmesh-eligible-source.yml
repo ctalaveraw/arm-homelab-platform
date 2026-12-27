@@ -1,0 +1,98 @@
+---
+- name: Provision independent trusted local terminal source
+  hosts: management
+  gather_facts: false
+  become: true
+  vars:
+    eligible_root: /var/lib/quietmesh-notification-source
+    terminal_lib: /usr/local/lib/quietmesh-terminal
+  tasks:
+    - name: Require deliberate source rollout from sealed release
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'r5c'
+          - ansible_connection == 'local'
+          - (quietmesh_release_sha | default('')) is match('^[a-f0-9]{40}$')
+          - quietmesh_eligible_enable | default(false) | bool
+    - name: Validate installed notification group
+      ansible.builtin.command:
+        argv: [/usr/bin/getent, group, quietmesh-notify]
+      changed_when: false
+    - name: Prepare strictly separated local source directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ eligible_root }}", owner: root, group: root, mode: '0755'}
+        - {path: "{{ eligible_root }}/public", owner: runner, group: quietmesh-notify, mode: '2750'}
+    - name: Provision immutable eligible stream identity once
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import os, uuid
+            root = "/var/lib/quietmesh-notification-source"
+            fd = os.open(root + "/stream-id", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
+            with os.fdopen(fd, "w") as handle:
+                os.fchmod(handle.fileno(), 0o444)
+                handle.write(uuid.uuid4().hex + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        creates: "{{ eligible_root }}/stream-id"
+    - name: Install separate source publisher from reviewed sealed release
+      ansible.builtin.copy:
+        remote_src: true
+        src: "/srv/apps/quietmesh-mcp/releases/{{ quietmesh_release_sha }}/ops/eligible_publish.py"
+        dest: "{{ terminal_lib }}/ops/eligible_publish.py"
+        owner: root
+        group: root
+        mode: '0644'
+    - name: Import exact MANUAL02 historical report without notification eligibility
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, -Bs, -m, ops.eligible_publish, import-manual02]
+        chdir: "{{ terminal_lib }}"
+      become_user: runner
+      register: manual02_import
+      changed_when: manual02_import.rc == 0 and (manual02_import.stdout | from_json).appended | bool
+    - name: Publish canonical MCP audit snapshot
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/quietmesh-terminal-receipts, publish]
+      become_user: runner
+      register: terminal_audit
+      changed_when: terminal_audit.rc == 0 and (terminal_audit.stdout | from_json).changed | bool
+    - name: Install independent publisher units
+      ansible.builtin.copy:
+        src: "{{ playbook_dir | dirname }}/templates/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: [quietmesh-eligible-source.service, quietmesh-eligible-source.timer]
+    - name: Validate publisher units
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemd-analyze
+          - verify
+          - /etc/systemd/system/quietmesh-eligible-source.service
+          - /etc/systemd/system/quietmesh-eligible-source.timer
+      changed_when: false
+    - name: Start bounded heartbeat publisher once
+      ansible.builtin.systemd_service:
+        name: quietmesh-eligible-source.service
+        daemon_reload: true
+        state: started
+    - name: Enable recurring publisher across boots
+      ansible.builtin.systemd_service:
+        name: quietmesh-eligible-source.timer
+        state: started
+        enabled: true
