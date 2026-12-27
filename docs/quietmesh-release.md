@@ -187,3 +187,14 @@ stop and reconcile; do not retry by weakening the guards.
 ### Optional recovery notifications
 
 See [QuietMesh recovery notifications](quietmesh-notifications.md) for the independent controller-only Gotify service. No native rollout is required.
+
+### CAPTURE02 source-check integration (paired P0 candidate)
+
+After the matching MCP native release is deployed and independently reviewed,
+the controller operator may explicitly run
+`python3 scripts/quietmesh/recovery-wave.py capture-source-check` from
+`/srv/platform` and type `SOURCECHECK`. It first runs the existing exact
+preflight, performs a bounded fresh kernel-read-only source check, rechecks
+PBS admission, and stores a private non-authorizing receipt. Do not run while
+another recovery operation is active. No backup, reservation, writer token,
+maintenance window or release is created. This still is not the capture writer.

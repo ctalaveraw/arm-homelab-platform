@@ -294,8 +294,47 @@ def status_summary(path, unit_state):
     }
 
 
-def capture_preflight():
-    """Foreground preflight, never an upload or vault write."""
+def validate_fresh_receipt(value, approval, material, preflight):
+    require(
+        value.get("ok") is True
+        and value.get("host") == "phy-home-srv-deb-proxmox-01"
+        and value.get("proposal_id") == approval["proposal_id"]
+        and value.get("source_run_id") == fingerprint(approval)
+        and value.get("fresh_source") == material["source"]
+        and value.get("source_identity") == material["identity"]
+        and value.get("source_rehashed") is True
+        and value.get("alias_removed") is True
+        and value.get("qm_config_text_sha256") == preflight["qm_config_text_sha256"]
+        and value.get("capture_authorized") is False
+        and value.get("release_authorized") is False
+        and type(value.get("checked_at")) is int
+        and approval["expires"] - 900 <= value["checked_at"] <= approval["expires"],
+        "fresh source receipt failed",
+    )
+
+
+def validate_pbs_preflight(value, key, material):
+    admission = value["admission"]
+    require(
+        value.get("ok") is True
+        and value.get("host") == "proxmox-backup-server-01"
+        and value.get("proposal_id") == key
+        and value.get("capture_authorized") is False
+        and value.get("release_authorized") is False
+        and admission["work_id"] == material["work_id"]
+        and admission["identity"] == material["identity"]
+        and admission["source"] == material["source"]
+        and admission["fits_at_observation"] is True
+        and admission["bound_bytes"] <= material["max_bound_bytes"]
+        and admission["reservation_state"] == "not_reserved"
+        and admission["execution_authorized"] is False
+        and admission["release_authorized"] is False,
+        "PBS admission receipt failed",
+    )
+
+
+def capture_preflight(*, fresh=False):
+    """Foreground preflight, optionally rehash the exact source; never uploads."""
     run(["sudo", "-v"])
     release = release_path()
     raw = run(["sudo", "-u", "quietmesh-mcp", "--", "/bin/bash", "-c", 'cd "$1" && exec .venv/bin/python -B -m ops.export_recovery_plan /run/quietmesh-mcp/gateway /run/quietmesh-mcp/evidence.json /run/quietmesh-mcp/observations', "_", str(release)], stdout=subprocess.PIPE).stdout
@@ -308,9 +347,10 @@ def capture_preflight():
     require(fingerprint(material) == key, "proposal identity")
     rows = [r for r in plan["queue"] if r["work_id"] == material["work_id"]]
     require(len(rows) == 1, "exact row")
-    print("CAPTURE02 preflight only —", material["volume"], "proposal", key)
+    print("CAPTURE02", "fresh source check" if fresh else "preflight only", "—", material["volume"], "proposal", key)
     print("No capture, write window, reservation, or release. Wait for other recovery jobs to finish.")
-    require(input("Type PREFLIGHT to check these two hosts: ") == "PREFLIGHT", "not approved")
+    phrase = "SOURCECHECK" if fresh else "PREFLIGHT"
+    require(input("Type " + phrase + " to check these two hosts: ") == phrase, "not approved")
     with (BASE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(prefix="preflight-", dir=BASE) as directory:
@@ -323,10 +363,32 @@ def capture_preflight():
                 require(pve["ok"] and pve["proposal_id"] == key and pve["host"] == "phy-home-srv-deb-proxmox-01" and pve["capture_authorized"] is False and pve["release_authorized"] is False, "PVE preflight failed")
                 bundle["source"] = pve.pop("source_receipt")
                 pbs = json.loads(remote(path, "pbs", command, json.dumps(bundle).encode()))
-                require(pbs["ok"] and pbs["proposal_id"] == key and pbs["host"] == "proxmox-backup-server-01" and pbs["capture_authorized"] is False and pbs["release_authorized"] is False, "PBS preflight failed")
+                validate_pbs_preflight(pbs, key, material)
                 del bundle["source"]
+                fresh_result = None
+                if fresh:
+                    approval = {
+                        "schema": 1, "action": "capture-source-check",
+                        "proposal_id": key, "release": release.name,
+                        "nonce": secrets.token_hex(16), "expires": int(time.time()) + 900,
+                    }
+                    request = {"approval": approval, "bundle": bundle}
+                    source_command = command.replace(" capture-preflight ", " capture-source-check ")
+                    require(source_command != command, "native source action")
+                    fresh_result = json.loads(remote(path, "pve", source_command, json.dumps(request).encode()))
+                    validate_fresh_receipt(fresh_result, approval, material, pve)
+                    # Recheck PBS native admission after the read. The hosts were not
+                    # locked together; this remains a sample, not a reservation.
+                    native_source = json.loads(remote(path, "pve", command, json.dumps(bundle).encode()))
+                    require(native_source["qm_config_text_sha256"] == pve["qm_config_text_sha256"], "PVE config drift")
+                    bundle["source"] = native_source["source_receipt"]
+                    pbs = json.loads(remote(path, "pbs", command, json.dumps(bundle).encode()))
+                    validate_pbs_preflight(pbs, key, material)
+                    del bundle["source"]
                 receipt = {"proposal_id": key, "release": release.name, "pve": pve, "pbs": pbs, "atomic_cross_host_sample": False, "reservation_state": "not_reserved", "capture_authorized": False, "release_authorized": False}
-                dest = BASE / ("preflight-" + key + "-" + secrets.token_hex(8) + ".json")
+                if fresh_result is not None:
+                    receipt["fresh_source_check"] = fresh_result
+                dest = BASE / (("source-check-" if fresh else "preflight-") + key + "-" + secrets.token_hex(8) + ".json")
                 write(dest, json.dumps(receipt, sort_keys=True).encode())
                 print(json.dumps(receipt, sort_keys=True))
                 print("PASS native preflight; not a capture approval. Receipt:", dest)
@@ -340,14 +402,14 @@ def main():
     os.umask(0o077)
     require(socket.gethostname() == "home-phy-srv-deb-gitops-controller-01" and pwd.getpwuid(os.getuid()).pw_name == "runner", "R5C runner required")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "resume", "status", "summary", "pause", "worker", "capture-preflight"))
+    parser.add_argument("action", choices=("run", "resume", "status", "summary", "pause", "worker", "capture-preflight", "capture-source-check"))
     parser.add_argument("run_id", nargs="?")
     args = parser.parse_args()
     BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
     require(BASE.resolve() == BASE and BASE.stat().st_uid == os.getuid() and not BASE.stat().st_mode & 0o077, "controller state path")
-    if args.action == "capture-preflight":
+    if args.action in ("capture-preflight", "capture-source-check"):
         require(not args.run_id, "unexpected run id")
-        capture_preflight()
+        capture_preflight(fresh=args.action == "capture-source-check")
         return
     if args.action == "run":
         require(not args.run_id, "unexpected run id")
