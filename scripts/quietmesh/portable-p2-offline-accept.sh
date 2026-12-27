@@ -15,6 +15,12 @@ git -C "$repo" archive "$sha" | tar -xf - -C "$tmp"
 cd "$tmp"
 printf '=== OFFLINE SOURCE ACCEPTANCE %s ===\n' "$sha"
 python3 -B -m unittest discover -s tests -p test_portable_p2.py -v
+if [[ -f tests/test_portable_legacy_wave.py ]]; then
+    python3 -B -m unittest discover -s tests -p test_portable_legacy_wave.py -v
+    python3 -B -m gateway.legacy_portable inventory --service network_stats_readonly
+else
+    echo 'Legacy expansion suite absent on this earlier reviewed commit; not accepted'
+fi
 python3 -B -m gateway.portable_benchmark --attempts 3
 python3 -B -m gateway.portable_bundle build "$tmp/review.pyz"
 python3 -B -m gateway.portable_bundle verify "$tmp/review.pyz"
