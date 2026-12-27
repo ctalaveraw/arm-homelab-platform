@@ -57,10 +57,19 @@ elif [[ "$mode" == --test-paired ]]; then
     notify trusted-source-review
 elif [[ "$mode" == --backup-paired ]]; then
     notify pair-archive-export
-elif [[ "$mode" == --review-trusted-source ]]; then
-    notify trusted-source-review
-elif [[ "$mode" == --review-trusted-progress ]]; then
-    notify trusted-progress-review
+elif [[ "$mode" == --review-trusted-source || "$mode" == --review-trusted-progress ]]; then
+    if [[ "$mode" == --review-trusted-source ]]; then
+        review=$(notify trusted-source-review)
+        expected_review=eligible_contract_review
+    else
+        review=$(notify trusted-progress-review)
+        expected_review=authenticated_contract_review
+    fi
+    printf '%s\n' "$review"
+    if ! /usr/bin/python3 -I -c 'import json,sys; sys.exit(json.load(sys.stdin).get("state") != sys.argv[1])' "$expected_review" <<< "$review"; then
+        echo "HOLD: producer publication not ready; no activation or delivery attempted." >&2
+        exit 1
+    fi
 elif [[ "$mode" == --test-activation ]]; then
     notify activation-self-test
 elif [[ "$mode" == --prepare-activation ]]; then

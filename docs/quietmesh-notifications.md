@@ -1366,8 +1366,9 @@ The notification playbook installs the consumer only. A review result of
 `not_provisioned` requires the separate parent producer playbook after the
 sealed MCP release is active; it is not a successful eligible review. Check
 the publisher service/timer, the fixed source root and publication, and then
-repeat `--review-trusted-source`. Do not prepare or approve a cutoff until
-review succeeds. If preparation holds there is no candidate digest to approve;
+repeat `--review-trusted-source`. Explicit producer review now exits nonzero when the producer is absent or
+not ready, even if its read-only probe executed successfully. Do not prepare
+or approve a cutoff until review succeeds. If preparation holds there is no candidate digest to approve;
 do not paste the literal placeholder. The activation command now reports
 fixed, redacted categories for missing producer/stream/publication, stale
 heartbeat, invalid ownership, missing/expired candidate and digest mismatch.
