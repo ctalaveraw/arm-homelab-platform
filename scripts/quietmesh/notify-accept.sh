@@ -3,8 +3,8 @@
 set -euo pipefail
 
 mode=${1:---read-only}
-if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow ) ]]; then
-    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow]" >&2
+if [[ $# -gt 1 || ( "$mode" != --read-only && "$mode" != --test-delivery && "$mode" != --test-receipt && "$mode" != --test-source && "$mode" != --test-policy && "$mode" != --test-journal && "$mode" != --audit-journal && "$mode" != --test-shadow && "$mode" != --init-shadow && "$mode" != --check-shadow && "$mode" != --test-health ) ]]; then
+    echo "Usage: sudo bash scripts/quietmesh/notify-accept.sh [--read-only|--test-delivery|--test-receipt|--test-source|--test-policy|--test-journal|--audit-journal|--test-shadow|--init-shadow|--check-shadow|--test-health]" >&2
     exit 2
 fi
 expected=home-phy-srv-deb-gitops-controller-01
@@ -52,6 +52,8 @@ echo "=== Notification state before test (normal policy) ==="
 notify diagnose normal
 if [[ "$mode" == --test-source ]]; then
     notify source-self-test
+elif [[ "$mode" == --test-health ]]; then
+    notify delivery-health-self-test
 elif [[ "$mode" == --test-policy ]]; then
     notify policy-self-test
 elif [[ "$mode" == --test-journal ]]; then
@@ -98,6 +100,8 @@ for unit in quietmesh-notify-sample.service quietmesh-notify-send.service; do
 done
 if [[ "$mode" == --test-source ]]; then
     echo "PASS controller inspection and isolated source cursor test; no delivery attempted."
+elif [[ "$mode" == --test-health ]]; then
+    echo "PASS controller inspection and isolated delivery health test; no delivery attempted."
 elif [[ "$mode" == --test-policy ]]; then
     echo "PASS controller inspection and isolated cadence policy test; no delivery attempted."
 elif [[ "$mode" == --test-journal ]]; then

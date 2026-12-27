@@ -257,6 +257,45 @@ fence. Read-only diagnostics expose retry state, attempts and exhaustion,
 without payloads or credentials. The existing `--test-policy` acceptance
 fixture also checks the retry boundary, offline.
 
+### Delivery health and operator recovery
+
+The existing read-only diagnostic now reports explicit ready/waiting counts,
+oldest pending age, delay until the next eligible attempt, ledger capacity
+and remaining entries, and age of the last provider acceptance. These are
+local queue facts, not a provider availability probe or phone receipt.
+Sampled status additionally exposes its retry delay and a rearm decision.
+A null delay means no eligible pending retry is recorded; zero means ready,
+not guaranteed dispatch (explicit events retain precedence). Negative ages
+indicate clock skew and should be investigated, not used to infer delivery.
+
+After fixing a delivery outage, use the following **only** if
+`status_rearm_decision` is `eligible`:
+
+    sudo -u quietmesh-notify /usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify.py rearm-sampled
+
+The command checks the current fresh observation against the exhausted
+semantic projection, refuses an active retry or changed/stale/unavailable
+observation, preserves the last accepted baseline and clock, and clears
+only the matching sampled exhaustion fence. It does not enqueue an explicit
+event, call Gotify, replay an old payload or bypass normal cadence/quiet
+policy. The next regular sender tick renders the then-current observation.
+An ambiguous previous provider acknowledgement can still yield a duplicate.
+A healthy unchanged observation cannot be rearmed twice.
+
+The controller adapter uses a private `sender/state.json.lock` POSIX advisory
+lock shared by the sender and both operator retry commands. A concurrent
+sender/retry holds rather than racing an in-flight provider acknowledgement.
+No schema or state migration is needed. Keep the lock file in place; never
+unlink it to clear contention. Do not roll back to an adapter that ignores
+this lock while invoking manual retries. The generic event ledger remains
+provider- and OS-independent.
+
+Review-only rollout acceptance (temporary fixtures, no production rearm or
+phone notification):
+
+    sudo bash scripts/quietmesh/notify-accept.sh --test-health
+
+
 ## Explicit urgent events (v2) — independent of sampled status
 
 The [notification v2 schema](../schemas/notification-event-v2.json) is an

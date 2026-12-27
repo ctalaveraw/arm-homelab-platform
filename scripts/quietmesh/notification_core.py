@@ -281,15 +281,37 @@ def retry_exhausted(path, event_id, current):
         db.close()
 
 
-def inspect(path):
+def inspect(path, current=None):
     """Read-only, bounded counters; never return event bodies or references."""
+    if current is not None and not math.isfinite(current):
+        raise ValueError("invalid inspection time")
+    health = {"ready": 0, "waiting": 0, "oldest_pending_age_seconds": None,
+              "next_eligible_in_seconds": None, "ledger_capacity": MAX_EVENTS,
+              "ledger_remaining": MAX_EVENTS, "last_provider_acceptance_age_seconds": None}
     if not path.exists():
-        return {"pending": 0, "accepted": 0, "exhausted": 0, "initialized": False}
+        result = {"pending": 0, "accepted": 0, "exhausted": 0, "initialized": False}
+        return {**result, **health} if current is not None else result
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
     try:
+        db.execute("BEGIN")
         counts = dict(db.execute("SELECT status,count(*) FROM events GROUP BY status"))
         exhausted = db.execute("SELECT id FROM events WHERE status='exhausted' ORDER BY created_at LIMIT 20")
-        return {**{k: counts.get(k, 0) for k in ("pending", "accepted", "exhausted")},
-                "initialized": True, "exhausted_event_ids": [row[0] for row in exhausted]}
+        result = {**{k: counts.get(k, 0) for k in ("pending", "accepted", "exhausted")},
+                  "initialized": True, "exhausted_event_ids": [row[0] for row in exhausted]}
+        if current is None:
+            return result
+        ready, oldest, next_at = db.execute(
+            """SELECT count(CASE WHEN next_at<=? THEN 1 END),min(created_at),min(next_at)
+               FROM events WHERE status='pending'""", (current,)).fetchone()
+        accepted_at = db.execute(
+            "SELECT max(accepted_at) FROM events WHERE status='accepted'").fetchone()[0]
+        health.update(
+            ready=ready, waiting=result["pending"] - ready,
+            oldest_pending_age_seconds=None if oldest is None else round(current - oldest),
+            next_eligible_in_seconds=None if next_at is None else max(0, math.ceil(next_at - current)),
+            ledger_remaining=MAX_EVENTS - sum(counts.values()),
+            last_provider_acceptance_age_seconds=None if accepted_at is None else round(current - accepted_at),
+        )
+        return {**result, **health}
     finally:
         db.close()
