@@ -52,6 +52,8 @@ portable_check() {
         return
     fi
     [[ $count == "${#files[@]}" ]] || die "Incomplete portable runtime"
+    # The inner Bash expands its own positional parameter after privilege drop.
+    # shellcheck disable=SC2016
     timeout --kill-after=5s 30s runuser -u quietmesh-mcp -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
         /bin/bash -c 'set -euo pipefail; cd "$1"; ulimit -v 262144; exec .venv/bin/python -B -m gateway.portable_entry smoke' _ "$release"
 }
