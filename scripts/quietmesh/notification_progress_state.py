@@ -9,13 +9,17 @@ import math
 import os
 import sqlite3
 import stat
+import uuid
 from contextlib import closing
 
 import notification_core as core
 import notification_policy as policy
 import notification_progress as progress
 
-VERSION = 1
+VERSION = 2
+MAX_ATTEMPTS = 4
+CLAIM_SECONDS = 30
+ELIGIBLE = ("routine_eligible", "milestone_eligible")
 MAX_SCOPES = 256
 MAX_FENCES = 256
 MAX_DB_BYTES = 32 * 1024 * 1024
@@ -42,19 +46,27 @@ def private_file(path):
         require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
 
 
-def schema_check(db):
-    require(db.execute("PRAGMA user_version").fetchone()[0] == VERSION)
-    require({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE sql IS NOT NULL")}
-            == {"scopes", "fences"})
+def schema_check(db, version=VERSION):
+    require(version in (1, VERSION) and db.execute("PRAGMA user_version").fetchone()[0] == version)
+    tables = {"scopes", "fences"} | ({"pending"} if version == VERSION else set())
+    require({row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE sql IS NOT NULL")} == tables)
     require(db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
             <= MAX_DB_BYTES)
-    for table, columns in (("scopes", ("scope", "attempt_key", "latest", "prior", "accepted", "last_accepted_at")),
-                           ("fences", ("attempt_key", "source_receipt", "receipt"))):
+    columns_by_table = {
+        "scopes": ("scope", "attempt_key", "latest", "prior", "accepted", "last_accepted_at"),
+        "fences": ("attempt_key", "source_receipt", "receipt"),
+    }
+    if version == VERSION:
+        columns_by_table["pending"] = ("scope", "observation", "attempts", "next_at", "token", "lease_until")
+    for table, columns in columns_by_table.items():
         info = db.execute(f"PRAGMA table_info({table})").fetchall()
         require(tuple(row[1] for row in info) == columns and tuple(row[5] for row in info)
                 == (1, *([0] * (len(columns) - 1))))
     require(db.execute("SELECT count(*) FROM scopes").fetchone()[0] <= MAX_SCOPES)
     require(db.execute("SELECT count(*) FROM fences").fetchone()[0] <= MAX_FENCES)
+    if version == VERSION:
+        require(db.execute("SELECT count(*) FROM pending").fetchone()[0] <= MAX_SCOPES)
+        require(not db.execute("SELECT 1 FROM pending LEFT JOIN scopes USING(scope) WHERE scopes.scope IS NULL").fetchone())
 
 
 def connect(path):
@@ -80,6 +92,15 @@ def connect(path):
                 attempt_key TEXT PRIMARY KEY, source_receipt TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL
             )""")
             db.execute("PRAGMA user_version=1")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+            # Additive migration; existing baselines/fences are not rewritten.
+            schema_check(db, 1)
+            db.execute("""CREATE TABLE pending (
+                scope TEXT PRIMARY KEY, observation TEXT NOT NULL,
+                attempts INTEGER NOT NULL, next_at REAL NOT NULL,
+                token TEXT, lease_until REAL
+            )""")
+            db.execute("PRAGMA user_version=2")
         schema_check(db)
         limit = MAX_DB_BYTES // db.execute("PRAGMA page_size").fetchone()[0]
         db.execute(f"PRAGMA max_page_count={limit}")
@@ -161,38 +182,49 @@ def record(path, observation, current, delivery_policy="normal", minutes=policy.
     scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
     with closing(connect(path)) as db:
         db.execute("BEGIN IMMEDIATE")
-        if fenced(db, attempt):
-            return outcome("terminal_fenced", suppressed(initial, "terminal_fenced"))
-        row = row_for(db, scope, attempt)
-        if row is None:
-            require(db.execute("SELECT count(*) FROM scopes").fetchone()[0] < MAX_SCOPES)
-            db.execute("INSERT INTO scopes VALUES (?,?,?,NULL,NULL,NULL)",
-                       (scope, attempt, core.encode(observation)))
-            db.commit()
-            return outcome("recorded", initial)
-        latest, prior, accepted, last_at = row
-        comparison = progress.compare(latest, observation)
-        if comparison in ("conflict", "out_of_order", "counter_regressed"):
-            return outcome("hold", suppressed(initial, "hold_inconsistent_observation"))
-        if comparison == "replay":
-            result = evaluate(latest, prior, accepted, last_at, current,
-                              delivery_policy, minutes, milestone_percent)
-            return outcome("replayed", result)
-        if comparison == "denominator_changed":
-            prior, accepted = None, None
-        else:
-            require(comparison == "comparable")
-            prior = latest
-        result = evaluate(observation, prior, accepted, last_at, current,
-                          delivery_policy, minutes, milestone_percent)
-        if result["decision"] == "hold_inconsistent_observation":
-            return outcome("hold", result)
-        db.execute("UPDATE scopes SET latest=?,prior=?,accepted=? WHERE scope=?",
-                   (core.encode(observation), None if prior is None else core.encode(prior),
-                    None if accepted is None else core.encode(accepted), scope))
+        result = record_in_transaction(db, observation, scope, attempt, initial, current,
+                                       delivery_policy, minutes, milestone_percent)
         db.commit()
-        return outcome("rebased" if comparison == "denominator_changed" else "recorded", result)
+        return result
 
+
+def record_in_transaction(db, observation, scope, attempt, initial, current,
+                          delivery_policy, minutes, milestone_percent):
+    if fenced(db, attempt):
+        return outcome("terminal_fenced", suppressed(initial, "terminal_fenced"))
+    active = db.execute("SELECT lease_until FROM pending WHERE scope=? AND token IS NOT NULL",
+                        (scope,)).fetchone()
+    if active is not None:
+        require(finite(active[0]))
+        if current < active[0]:
+            return outcome("claim_active", suppressed(initial, "claim_active"))
+    row = row_for(db, scope, attempt)
+    if row is None:
+        require(db.execute("SELECT count(*) FROM scopes").fetchone()[0] < MAX_SCOPES)
+        db.execute("INSERT INTO scopes VALUES (?,?,?,NULL,NULL,NULL)",
+                   (scope, attempt, core.encode(observation)))
+        return outcome("recorded", initial)
+    latest, prior, accepted, last_at = row
+    comparison = progress.compare(latest, observation)
+    if comparison in ("conflict", "out_of_order", "counter_regressed"):
+        return outcome("hold", suppressed(initial, "hold_inconsistent_observation"))
+    if comparison == "replay":
+        result = evaluate(latest, prior, accepted, last_at, current,
+                          delivery_policy, minutes, milestone_percent)
+        return outcome("replayed", result)
+    if comparison == "denominator_changed":
+        prior, accepted = None, None
+    else:
+        require(comparison == "comparable")
+        prior = latest
+    result = evaluate(observation, prior, accepted, last_at, current,
+                      delivery_policy, minutes, milestone_percent)
+    if result["decision"] == "hold_inconsistent_observation":
+        return outcome("hold", result)
+    db.execute("UPDATE scopes SET latest=?,prior=?,accepted=? WHERE scope=?",
+               (core.encode(observation), None if prior is None else core.encode(prior),
+                None if accepted is None else core.encode(accepted), scope))
+    return outcome("rebased" if comparison == "denominator_changed" else "recorded", result)
 
 def record_acceptance(path, observation, accepted_at, current):
     """Record an exact latest-sample acceptance; never sends or infers acceptance.
@@ -209,6 +241,7 @@ def record_acceptance(path, observation, accepted_at, current):
     with closing(connect(path)) as db:
         db.execute("BEGIN IMMEDIATE")
         require(not fenced(db, attempt))
+        require(not db.execute("SELECT 1 FROM pending WHERE scope=?", (scope,)).fetchone())
         row = row_for(db, scope, attempt)
         require(row is not None and row[0] == observation)
         _, _, accepted, last_at = row
@@ -252,9 +285,135 @@ def fence_attempt(path, receipt, current):
         return True
 
 
+def finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def pending_row(raw):
+    observation, attempts, next_at, token, lease_until = raw
+    item = decode(observation)
+    require(item is not None and type(attempts) is int and 0 <= attempts <= MAX_ATTEMPTS)
+    require(finite(next_at) and (token is None) == (lease_until is None))
+    if token is not None:
+        require(isinstance(token, str) and len(token) == 32 and attempts > 0
+                and finite(lease_until) and lease_until <= next_at)
+    return item, attempts, next_at, token, lease_until
+
+
+def queue(path, observation, current, delivery_policy="normal", minutes=policy.DEFAULT_MINUTES,
+          milestone_percent=0):
+    """Atomically record and coalesce an eligible latest observation, never send.
+
+    Retain an existing retry budget across replacements; an active claim may
+    not be replaced. A stale/suppressed candidate is never dispatched.
+    """
+    initial = progress.evaluate(observation, None, None, None, current, delivery_policy, minutes,
+                                milestone_percent)
+    if initial["decision"] == "stale_observation":
+        return outcome("stale", initial)
+    scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        raw = db.execute("SELECT observation,attempts,next_at,token,lease_until FROM pending WHERE scope=?",
+                         (scope,)).fetchone()
+        old = pending_row(raw) if raw is not None else None
+        if old is not None:
+            require(key(old[0], progress.IDENTITY) == scope)
+        result = record_in_transaction(db, observation, scope, attempt, initial, current,
+                                       delivery_policy, minutes, milestone_percent)
+        if result["state"] in ("recorded", "replayed", "rebased") and result["preview"]["decision"] in ELIGIBLE:
+            if old is None:
+                db.execute("INSERT INTO pending VALUES (?,?,0,?,NULL,NULL)",
+                           (scope, core.encode(observation), current))
+            elif old[0] != observation:
+                db.execute("UPDATE pending SET observation=?,token=NULL,lease_until=NULL WHERE scope=?",
+                           (core.encode(observation), scope))
+            result["pending"] = "exhausted" if old is not None and old[1] == MAX_ATTEMPTS else "queued"
+        db.commit()
+        return result
+
+
+def claim(path, current, delivery_policy="normal", minutes=policy.DEFAULT_MINUTES,
+          milestone_percent=0, profile="concise"):
+    """Persist a bounded attempt before returning a neutral presentation.
+
+    No provider call. A future adapter must serialize actual I/O with producer
+    mutation and terminal fencing, and finish within the claim window. A lost
+    acknowledgement may lead to duplicate provider acceptance after expiry.
+    """
+    require(finite(current) and profile in core.PROFILES and delivery_policy in policy.POLICIES)
+    policy.interval_seconds(minutes)
+    policy.validate_milestone(milestone_percent)
+    if not path.exists() and not path.is_symlink():
+        return None
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        candidates = db.execute("SELECT scope,observation,attempts,next_at,token,lease_until FROM pending "
+                                "ORDER BY next_at,scope").fetchall()
+        for scope, *raw in candidates:
+            item, attempts, next_at, _, _ = pending_row(raw)
+            require(key(item, progress.IDENTITY) == scope)
+            if attempts >= MAX_ATTEMPTS or current < next_at:
+                continue
+            attempt = key(item, ATTEMPT_KEYS)
+            if fenced(db, attempt):
+                continue
+            row = row_for(db, scope, attempt)
+            require(row is not None)
+            latest, prior, accepted, last_at = row
+            if latest != item:
+                continue
+            preview = evaluate(item, prior, accepted, last_at, current,
+                               delivery_policy, minutes, milestone_percent)
+            if preview["decision"] not in ELIGIBLE:
+                continue
+            token = uuid.uuid4().hex
+            lease_until = current + CLAIM_SECONDS
+            delay = 60 * 2**attempts
+            db.execute("UPDATE pending SET attempts=?,next_at=?,token=?,lease_until=? WHERE scope=?",
+                       (attempts + 1, current + delay, token, lease_until, scope))
+            presentation = progress.render_preview(preview, profile)
+            db.commit()
+            return {"observation": item, "presentation": presentation, "token": token,
+                    "lease_until": lease_until, "attempt": attempts + 1, "delivery_eligible": False}
+        return None
+
+
+def settle(path, observation, token, current, provider_accepted):
+    """Exact claim acknowledgement or failure, atomic with the accepted baseline.
+
+    No late or stale-token acknowledgement, no implicit rearm or terminal claim.
+    Unknown outcomes consume a retry budget; the caller must not claim exactly once.
+    """
+    progress.validate(observation)
+    require(finite(current) and type(provider_accepted) is bool and isinstance(token, str) and path.exists())
+    scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        raw = db.execute("SELECT observation,attempts,next_at,token,lease_until FROM pending WHERE scope=?",
+                         (scope,)).fetchone()
+        require(raw is not None)
+        item, _, _, active, lease_until = pending_row(raw)
+        require(active is not None and active == token and item == observation
+                and lease_until - CLAIM_SECONDS <= current < lease_until)
+        if provider_accepted:
+            require(not fenced(db, attempt))
+            row = row_for(db, scope, attempt)
+            require(row is not None and row[0] == observation)
+            require(row[3] is None or current >= row[3])
+            db.execute("UPDATE scopes SET accepted=?,last_accepted_at=? WHERE scope=?",
+                       (core.encode(observation), current, scope))
+            db.execute("DELETE FROM pending WHERE scope=?", (scope,))
+        else:
+            db.execute("UPDATE pending SET token=NULL,lease_until=NULL WHERE scope=?", (scope,))
+        db.commit()
+        return provider_accepted
+
+
 def inspect(path):
     """Bounded redacted state counts only; never initialize or expose evidence."""
-    result = {"state": "not_initialized", "scope_capacity": MAX_SCOPES, "fence_capacity": MAX_FENCES,
+    result = {"state": "not_initialized", "pending_scopes": 0, "exhausted_scopes": 0,
+              "fenced_pending_scopes": 0, "scope_capacity": MAX_SCOPES, "fence_capacity": MAX_FENCES,
               "scopes": 0, "fenced_scopes": 0, "terminal_fences": 0, "delivery_eligible": False}
     if not path.exists() and not path.is_symlink():
         return result
@@ -262,12 +421,22 @@ def inspect(path):
         private_file(path)
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
             db.execute("BEGIN")
-            schema_check(db)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            schema_check(db, version)
             scopes = db.execute("SELECT count(*) FROM scopes").fetchone()[0]
             fences = db.execute("SELECT count(*) FROM fences").fetchone()[0]
             blocked = db.execute("SELECT count(*) FROM scopes JOIN fences USING(attempt_key)").fetchone()[0]
             require(0 <= blocked <= scopes <= MAX_SCOPES and 0 <= fences <= MAX_FENCES)
-            return {**result, "state": "review" if scopes == MAX_SCOPES or fences == MAX_FENCES else "ready",
+            counts = {}
+            if version == VERSION:
+                pending = db.execute("SELECT count(*) FROM pending").fetchone()[0]
+                exhausted = db.execute("SELECT count(*) FROM pending WHERE attempts=?", (MAX_ATTEMPTS,)).fetchone()[0]
+                fenced_pending = db.execute("SELECT count(*) FROM pending JOIN scopes USING(scope) "
+                                            "JOIN fences USING(attempt_key)").fetchone()[0]
+                counts = {"pending_scopes": pending, "exhausted_scopes": exhausted,
+                          "fenced_pending_scopes": fenced_pending}
+            return {**result, **counts, "state": "review" if scopes == MAX_SCOPES or fences == MAX_FENCES else
+                    ("legacy" if version == 1 else "ready"),
                     "scopes": scopes, "fenced_scopes": blocked, "terminal_fences": fences}
     except (ValueError, OSError, sqlite3.Error):
         return {**result, "state": "hold"}

@@ -149,11 +149,112 @@ class ProgressStateTests(unittest.TestCase):
             state.record(self.path, self.second, NOW)
         self.path.chmod(0o600)
         with closing(sqlite3.connect(self.path)) as db:
-            db.execute("PRAGMA user_version=2")
+            db.execute("PRAGMA user_version=99")
             db.commit()
         self.assertEqual(state.inspect(self.path)["state"], "hold")
         with self.assertRaises(state.ProgressHold):
             state.record(self.path, self.second, NOW)
+
+    def test_pending_coalesces_without_resetting_retry(self):
+        self.baseline()
+        self.assertEqual(state.queue(self.path, self.second, NOW, milestone_percent=10)["pending"], "queued")
+        first = state.claim(self.path, NOW, milestone_percent=10)
+        self.assertEqual(first["attempt"], 1)
+        self.assertFalse(first["delivery_eligible"])
+        newer = observation(40, 3, NOW + 10)
+        self.assertEqual(state.queue(self.path, newer, NOW + 10, milestone_percent=10)["state"], "claim_active")
+        self.assertIsNone(state.claim(self.path, NOW + 10, milestone_percent=10))
+        self.assertFalse(state.settle(self.path, self.second, first["token"], NOW + 10, False))
+        state.queue(self.path, newer, NOW + 10, milestone_percent=10)
+        self.assertIsNone(state.claim(self.path, NOW + 59, milestone_percent=10))
+        second = state.claim(self.path, NOW + 60, milestone_percent=10)
+        self.assertEqual(second["observation"], newer)
+        self.assertEqual(second["attempt"], 2)
+        self.assertIn("40%", second["presentation"]["body"])
+        with self.assertRaises(state.ProgressHold):
+            state.settle(self.path, newer, first["token"], NOW + 61, True)
+        self.assertTrue(state.settle(self.path, newer, second["token"], NOW + 61, True))
+        self.assertEqual(state.inspect(self.path)["pending_scopes"], 0)
+        self.assertEqual(state.record(self.path, newer, NOW + 62)["preview"]["decision"], "unchanged")
+
+    def test_claim_expiry_and_exhaustion_survive_replacement(self):
+        state.queue(self.path, self.first, NOW)
+        claim = state.claim(self.path, NOW)
+        with self.assertRaises(state.ProgressHold):
+            state.settle(self.path, self.first, claim["token"], NOW + 30, True)
+        for number, elapsed in enumerate((60, 180, 420), 2):
+            item = observation(10 + number, number, NOW + elapsed)
+            state.queue(self.path, item, NOW + elapsed)
+            claim = state.claim(self.path, NOW + elapsed)
+            self.assertEqual(claim["attempt"], number)
+        newest = observation(25, 5, NOW + 900)
+        self.assertEqual(state.queue(self.path, newest, NOW + 900)["pending"], "exhausted")
+        self.assertIsNone(state.claim(self.path, NOW + 900))
+        self.assertEqual(state.inspect(self.path)["exhausted_scopes"], 1)
+
+    def test_stale_quiet_and_terminal_fence_skip_without_blocking_other_scope(self):
+        self.assertIsNone(state.claim(self.path, NOW))
+        self.assertFalse(self.path.exists())
+        state.queue(self.path, self.first, NOW)
+        self.assertIsNone(state.claim(self.path, NOW, delivery_policy="quiet"))
+        self.assertIsNone(state.claim(self.path, NOW + 301))
+        fresh = observation(30, 2, NOW + 301)
+        state.queue(self.path, fresh, NOW + 301)
+        state.fence_attempt(self.path, receipt(self.first), NOW + 301)
+        other = dict(fresh, operation_id="other")
+        state.queue(self.path, other, NOW + 301)
+        claim = state.claim(self.path, NOW + 301)
+        self.assertEqual(claim["observation"], other)
+        self.assertEqual(state.inspect(self.path)["fenced_pending_scopes"], 1)
+
+    def test_fence_after_claim_cannot_ack_or_retry(self):
+        state.queue(self.path, self.first, NOW)
+        claim = state.claim(self.path, NOW)
+        state.fence_attempt(self.path, receipt(self.first), NOW)
+        with self.assertRaises(state.ProgressHold):
+            state.settle(self.path, self.first, claim["token"], NOW + 1, True)
+        self.assertIsNone(state.claim(self.path, NOW + 60))
+
+    def test_direct_ack_cannot_bypass_pending_claim(self):
+        state.queue(self.path, self.first, NOW)
+        with self.assertRaises(state.ProgressHold):
+            state.record_acceptance(self.path, self.first, NOW, NOW)
+
+    def test_superseded_pending_cannot_claim_even_after_quiet_changes(self):
+        state.queue(self.path, self.first, NOW)
+        state.queue(self.path, self.second, NOW, delivery_policy="quiet")
+        self.assertIsNone(state.claim(self.path, NOW))
+        state.queue(self.path, self.second, NOW)
+        self.assertEqual(state.claim(self.path, NOW)["observation"], self.second)
+
+    def test_additive_v1_migration_preserves_baseline_and_fence(self):
+        self.baseline()
+        state.fence_attempt(self.path, receipt(dict(self.first, operation_id="other")), NOW)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP TABLE pending")
+            db.execute("PRAGMA user_version=1")
+            db.commit()
+        before = self.path.read_bytes()
+        self.assertEqual(state.inspect(self.path)["state"], "legacy")
+        self.assertEqual(self.path.read_bytes(), before)
+        state.queue(self.path, self.second, NOW, milestone_percent=10)
+        self.assertEqual(state.claim(self.path, NOW, milestone_percent=10)["observation"], self.second)
+        self.assertEqual(state.inspect(self.path)["terminal_fences"], 1)
+        self.assertEqual(state.inspect(self.path)["state"], "ready")
+
+    def test_queue_rolls_back_observation_on_pending_failure(self):
+        self.baseline()
+        original = state.record_in_transaction
+
+        def interrupted(*args):
+            original(*args)
+            raise RuntimeError("fixture interruption before pending admission")
+
+        with patch.object(state, "record_in_transaction", side_effect=interrupted), self.assertRaises(RuntimeError):
+            state.queue(self.path, self.second, NOW, milestone_percent=10)
+        self.assertEqual(state.record(self.path, self.first, NOW)["state"], "replayed")
+        self.assertEqual(state.inspect(self.path)["pending_scopes"], 0)
+        self.assertEqual(state.queue(self.path, self.second, NOW, milestone_percent=10)["pending"], "queued")
 
     def test_self_test(self):
         notify.progress_state_self_test()

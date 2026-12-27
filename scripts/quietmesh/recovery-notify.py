@@ -1354,7 +1354,27 @@ def progress_state_self_test():
         report = progress_state.inspect(path)
         if report["scopes"] != 3 or report["fenced_scopes"] != 1 or report["delivery_eligible"]:
             raise ValueError("progress state inspection fixture failed")
-    print("PASS isolated durable progress baselines, concurrent scopes, replay and terminal fence; no delivery attempted")
+        # Same disposable database: exact claim, coalescing, persisted backoff,
+        # and terminal suppression; no network or provider invoked.
+        if progress_state.queue(path, other, current)["pending"] != "queued":
+            raise ValueError("progress pending fixture failed")
+        claim = progress_state.claim(path, current)
+        if claim is None or claim["attempt"] != 1 or claim["delivery_eligible"]:
+            raise ValueError("progress claim fixture failed")
+        progress_state.settle(path, other, claim["token"], current + 1, False)
+        newer = dict(second, operation_id="copy-two")
+        progress_state.queue(path, newer, current + 1)
+        if progress_state.claim(path, current + 59) is not None:
+            raise ValueError("progress retry boundary fixture failed")
+        retry = progress_state.claim(path, current + 60)
+        if retry is None or retry["attempt"] != 2 or retry["observation"] != newer:
+            raise ValueError("progress coalescing fixture failed")
+        if not progress_state.settle(path, newer, retry["token"], current + 61, True):
+            raise ValueError("progress exact claim acceptance fixture failed")
+        if progress_state.inspect(path)["pending_scopes"] != 0:
+            raise ValueError("progress pending cleanup fixture failed")
+
+    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing and retry; no delivery attempted")
 
 
 def readiness_self_test():

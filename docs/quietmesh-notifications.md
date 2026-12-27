@@ -978,8 +978,7 @@ Only a trusted future sender can assert provider acceptance, and only for
 the exact stored latest observation; repeats are idempotent and cannot move
 the original accepted time. Superseded or fenced acknowledgement holds.
 The future dispatch integration must serialize actual provider I/O against
-observation/acknowledgement changes and separately implement durable pending
-presentation/retry handling. Acceptance does not prove receipt on a device.
+observation/acknowledgement changes. Acceptance does not prove receipt on a device.
 
 An explicit immutable terminal receipt can fence every phase/unit of one
 exact operation attempt, including future-arriving progress for that
@@ -997,3 +996,42 @@ and single link on POSIX); caller must use a private directory. No automatic
 archive/purge, compaction, phase retirement or production restore is supplied.
 The existing explicit ledger archive does not cover this separately reserved
 database; a reviewed backup/restore policy is required before live routing.
+
+### Durable pending progress and retry (isolated, not routed)
+
+The same private database now supports a transactional pending candidate per
+scope. The explicit `queue` primitive records the observation and queues the
+eligible candidate in a single SQLite transaction. Coalescing replaces only
+the candidate; it preserves the retry count and next eligible time. A direct
+baseline acknowledgement cannot bypass an outstanding candidate. `claim`
+rechecks the exact latest observation, terminal fence, freshness and current
+cadence/milestone policy, then persists its attempt and a 30-second claim token
+before returning a neutral presentation rendered with the current profile.
+It does not invoke any provider; the observation (not a provider-specific or
+stale rendered payload) is persisted. Quiet or stale candidates cannot claim;
+a fenced or superseded candidate cannot prevent another independent scope
+from claiming. The candidate remains bounded by the existing scope limit.
+
+Four attempts per outstanding scope, with 60/120/240/480-second backoff, are
+consumed before network I/O could occur. New observations never automatically
+rearm exhausted candidates. Failed or expired claims keep their retry
+history; a token can only be settled within its claim window. An exact
+provider acceptance updates the accepted observation and removes its pending
+candidate atomically. An explicit terminal fence blocks subsequent claims
+and acceptance even if a claim was outstanding. It cannot retract an
+already-started external request. Future live integration must serialize
+provider I/O with producer mutation/fencing, use a timeout within the claim
+window, and treat a crash between remote acceptance and local settlement as
+ambiguous; no exactly-once or device-receipt guarantee. No live call site is
+added here.
+
+Schema v2 adds the pending table without rewriting v1 baselines or fences.
+Diagnostics read v1 as legacy without modifying it; an explicit primitive
+transaction validates and migrates v1, then uses v2. Older code intentionally
+holds on v2: do not roll back a populated state without reviewed preservation
+and downgrade/restore guidance. The controller's reserved progress store is
+currently uninitialized; deployment itself does not create or migrate it.
+Diagnostics include pending, retry-budget-exhausted, and fenced pending
+counts. The existing `--test-progress-state` acceptance now includes
+coalescing, claim and retry settlement in a disposable database. No production
+progress store, provider, source, timer or recovery operation is activated.
