@@ -430,5 +430,35 @@ class SharedSchedulerTests(unittest.TestCase):
         dispatch.assert_not_called()
 
 
+class BoundedCanaryTests(unittest.TestCase):
+    def test_canary_is_one_attempt_no_ledger_mutation_and_same_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            sent = []
+            def send(presentation):
+                with self.assertRaises(notify.SenderBusy), notify.sender_lock(state):
+                    self.fail("canary did not hold shared sender lock")
+                sent.append(presentation)
+            with patch("builtins.print"):
+                identifier = notify.bounded_canary(state, SimpleNamespace(send=send))
+            self.assertEqual(len(sent), 1)
+            self.assertIn("synthetic only", sent[0]["title"])
+            self.assertIn(identifier, sent[0]["body"])
+            self.assertFalse(state.exists())
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["state.lock"])
+            with notify.sender_lock(state), self.assertRaises(notify.SenderBusy):
+                notify.bounded_canary(state, SimpleNamespace(send=send))
+            self.assertEqual(len(sent), 1)
+
+    def test_canary_ambiguous_outcome_never_prints_acceptance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            provider = SimpleNamespace(send=lambda _: (_ for _ in ()).throw(notify.gotify.ProviderOutcomeUnknown()))
+            with patch("builtins.print") as output, self.assertRaises(notify.gotify.ProviderOutcomeUnknown):
+                notify.bounded_canary(state, provider)
+            self.assertEqual(output.call_count, 1)
+            self.assertNotIn("PASS", repr(output.call_args_list))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,13 @@
 """Offline source stream identity, cursor and outbox transaction tests."""
 
 import copy
+import json
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -203,6 +208,128 @@ class SourceCursorTests(unittest.TestCase):
             notify.source_self_test()
         self.assertIn("no production cursor", str(printed.call_args_list))
         self.assertEqual(self.path.read_bytes(), before)
+
+
+class PairedTerminalTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.events, self.progress, self.state = (root / name for name in ("events", "progress", "status"))
+        sources.activate(self.events, SOURCE, STREAM, 0, stamp(NOW), NOW)
+        self.events.chmod(0o600)
+        self.receipt = batch_at()["receipts"][0]
+        self.fence = {name: self.receipt[name] for name in ("source", "operation_id", "correlation_id", "receipt_id")}
+        self.fence.update(attempt=1, outcome="completed", occurred_at=self.receipt["occurred_at"])
+
+    def admit(self, rows=None, fences=None):
+        return notify.admit_terminal_page(self.state, self.events, self.progress,
+                                          page(0, [live(1, self.receipt)] if rows is None else rows),
+                                          [self.fence] if fences is None else fences, NOW)
+
+    def counts(self):
+        return (sources.inspect_source(self.events, SOURCE)["cursor"], core.inspect(self.events)["pending"],
+                notify.progress_state.inspect(self.progress)["terminal_fences"])
+
+    def test_commit_and_exact_replay_bind_attempt(self):
+        self.assertEqual(self.admit()["created"], 1)
+        self.assertEqual(self.counts(), (1, 1, 1))
+        self.assertTrue(self.admit()["replayed"])
+        with self.assertRaises(sources.SourceHold):
+            self.admit(fences=[dict(self.fence, attempt=2)])
+        self.assertEqual(self.counts(), (1, 1, 1))
+
+    def test_precommit_fault_rolls_back_both_databases(self):
+        original = notify.progress_state.fence_in_transaction
+        def interrupted(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError("fixture interrupted after fence insert")
+        with (patch.object(notify.progress_state, "fence_in_transaction", interrupted),
+              self.assertRaises(RuntimeError)):
+            self.admit()
+        self.assertEqual(self.counts(), (0, 0, 0))
+        self.assertEqual(self.admit()["created"], 1)
+        self.assertEqual(self.counts(), (1, 1, 1))
+
+    def test_process_exit_before_commit_recovers_both_ledgers(self):
+        # Real abrupt process exit after both ledgers have been written but
+        # before commit; disposable local files only.
+        worker = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import notification_source as source
+import notification_progress_state as progress
+original = progress.fence_in_transaction
+def interrupt(*args, **kwargs):
+    original(*args, **kwargs)
+    os._exit(73)
+progress.fence_in_transaction = interrupt
+request = json.load(sys.stdin)
+source.admit_page_with_fences(Path(sys.argv[2]), Path(sys.argv[3]), **request)
+"""
+        result = subprocess.run([sys.executable, "-IB", "-c", worker,
+                                 str(Path(notify.__file__).parent), str(self.events), str(self.progress)],
+                                input=json.dumps({"page": page(0, [live(1, self.receipt)]),
+                                                  "fences": [self.fence], "current": NOW}),
+                                text=True, capture_output=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 73, result.stderr)
+        # Reopen writable connections to allow SQLite hot-journal recovery
+        # before read-only diagnostics. This never alters production state.
+        with closing(core.connect(self.events)), closing(notify.progress_state.connect(self.progress)):
+            pass
+        self.assertEqual(self.counts(), (0, 0, 0))
+        self.assertEqual(self.admit()["created"], 1)
+
+    def test_replay_missing_fence_is_hold_not_reconstruction(self):
+        self.admit()
+        with closing(sqlite3.connect(self.progress)) as db:
+            db.execute("DELETE FROM fences")
+            db.commit()
+        with self.assertRaises(sources.SourceHold):
+            self.admit()
+        self.assertEqual(self.counts(), (1, 1, 0))
+
+    def test_ineligible_mismatched_and_missing_fences_hold(self):
+        with self.assertRaises(ValueError):
+            self.admit(rows=[dict(live(1, self.receipt), delivery_eligible=False)])
+        for fences in ([], [dict(self.fence, outcome="failed")],
+                       [dict(self.fence, correlation_id="different")],
+                       [dict(self.fence, receipt_id="different")]):
+            with self.assertRaises(ValueError):
+                self.admit(fences=fences)
+        self.assertEqual(self.counts(), (0, 0, 0))
+
+    def test_holds_and_pre_cutoff_records_do_not_fence(self):
+        hold = dict(self.receipt, outcome="uncertain", postcondition="unknown")
+        past = batch_at(NOW - 1)["receipts"][0]
+        with self.assertRaises(sources.SourceHold):
+            self.admit(rows=[live(1, hold), live(2, past)])
+        result = self.admit(rows=[live(1, hold), live(2, past)], fences=[])
+        self.assertEqual((result["historical_skipped"], self.counts()), (1, (2, 1, 0)))
+
+    def test_capacity_rejection_and_sender_contention(self):
+        with patch.object(core, "MAX_EVENTS", 0), self.assertRaises(core.LedgerFull):
+            self.admit()
+        with notify.sender_lock(self.state), self.assertRaises(notify.SenderBusy):
+            self.admit()
+        self.assertEqual(self.counts(), (0, 0, 0))
+
+    def test_wal_mode_holds_without_cursor_or_fence(self):
+        with closing(sqlite3.connect(self.events)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        with self.assertRaises(sources.SourceHold):
+            self.admit()
+        self.assertEqual(self.counts(), (0, 0, 0))
+
+    def test_atomic_fence_conflict_rolls_back_entire_page(self):
+        other = batch_at()["receipts"][0]
+        other_fence = {name: other[name] for name in ("source", "operation_id", "correlation_id", "receipt_id")}
+        other_fence.update(attempt=1, outcome="completed", occurred_at=other["occurred_at"])
+        notify.progress_state.fence_attempt(self.progress, dict(other_fence, receipt_id="conflict"), NOW)
+        with self.assertRaises(notify.progress_state.ProgressHold):
+            self.admit(rows=[live(1, self.receipt), live(2, other)], fences=[self.fence, other_fence])
+        self.assertEqual(self.counts(), (0, 0, 1))
 
 
 if __name__ == "__main__":

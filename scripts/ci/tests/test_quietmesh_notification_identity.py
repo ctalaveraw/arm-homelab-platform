@@ -62,5 +62,23 @@ class NotificationIdentityTests(unittest.TestCase):
         self.assertNotIn('/usr/sbin/runuser -u quietmesh-mcp -- /usr/local/libexec/quietmesh-notify-sample', self.helper)
 
 
+    def test_canary_is_manual_static_and_uses_same_credential_boundary(self):
+        root = ROOT / "ansible/templates"
+        sender = (root / "quietmesh-notify-send.service.j2").read_text()
+        canary = (root / "quietmesh-notify-canary.service.j2").read_text()
+        for key in ("User=", "Group=", "UMask=", "LoadCredential=", "ProtectSystem=",
+                    "ProtectHome=", "PrivateTmp=", "CapabilityBoundingSet=", "InaccessiblePaths=", "ReadWritePaths="):
+            self.assertEqual([line for line in sender.splitlines() if line.startswith(key)],
+                             [line for line in canary.splitlines() if line.startswith(key)])
+        self.assertNotIn("[Install]", canary)
+        self.assertIn("bounded-provider-canary", canary)
+        self.assertIn("Restart=no", canary)
+        enable = next(task for task in self.tasks if task["name"] ==
+                      "Enable independent timers only with explicit activation")
+        self.assertNotIn("quietmesh-notify-canary.service", enable["loop"])
+        self.assertIn('if [[ "$mode" == --test-bounded-provider ]]; then', self.helper)
+        self.assertEqual(self.helper.count("systemctl start quietmesh-notify-canary.service"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

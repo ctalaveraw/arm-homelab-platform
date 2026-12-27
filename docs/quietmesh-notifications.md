@@ -1152,3 +1152,53 @@ controller fixture exercises real shared lock contention and an isolated
 worker rejection before network; hosted tests also exercise subprocess
 timeout, redaction, payload mapping and scheduling gates. No real bounded
 provider acceptance or device receipt is claimed.
+
+### Paired terminal admission and bounded provider canary
+
+A future authenticated terminal adapter can use `admit_terminal_page` under
+the existing sender lock. Every newly eligible terminal receipt must supply
+one explicit attempt fence matching source, operation, correlation, receipt,
+occurrence time and terminal state. The attempt number is producer evidence,
+not inferred from a count or run name. Holds, uncertain results, historical
+and pre-cutoff events do not fence progress. A mismatched/missing/duplicate
+fence holds the entire page. The replay digest includes the exact fence
+mapping; a missing fence on exact replay holds rather than reconstructs it.
+
+For paired admission only, the adjacent private SQLite files are opened in
+one attached rollback-journal transaction, with FULL synchronous mode and
+the same filesystem; WAL, other journal modes, unsafe paths and cross-device
+files hold. This uses SQLite's multi-database commit mechanism rather than
+two independently committed transactions. A write error rolls back both
+event/cursor and progress fence; the private progress schema may already
+have been initialized. Durability assumes a trusted local filesystem and
+working SQLite/OS/storage sync semantics. The common sender lock prevents
+provider dispatch while this transaction is running. A provider request
+already in flight cannot be retracted. Separate ledger archives are not a
+paired production restore protocol: coordinated backup/restore and eligible
+producer trust remain prerequisites to production activation.
+
+The deployment also installs a **static, manual-only** canary service with
+the same isolated credentials and sandbox as the original sender. It has
+no timer, automatic restart or install target. Only an explicit operator
+invocation sends a clearly synthetic notification using the 15-second
+bounded worker. It holds the sender lock but never writes source cursors,
+event/progress ledgers or sampled status; no MCP observation is triggered.
+The canary ID is logged, and a successful process means HTTP acceptance,
+not phone receipt. A failed/ambiguous attempt is not retried automatically;
+check the phone before deliberately repeating it.
+
+After reviewed rollout, run the isolated combined test first:
+
+```sh
+sudo bash scripts/quietmesh/notify-accept.sh --test-progress-state
+```
+
+Then, only when ready for an actual synthetic phone notification:
+
+```sh
+sudo bash scripts/quietmesh/notify-accept.sh --test-bounded-provider
+```
+
+This latter command checks the sealed program and static loaded unit before
+starting it. The original sender and both timers are unchanged; source
+activation and real operation-progress dispatch remain disabled.

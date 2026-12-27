@@ -290,24 +290,34 @@ def validate_fence(receipt):
     return receipt
 
 
-def fence_attempt(path, receipt, current):
-    """Retain an explicit terminal receipt for an exact attempt; no verification or delivery."""
+def fence_in_transaction(db, receipt, current, schema="main"):
+    """Exact attempt fence in a caller-owned write transaction on a fixed schema."""
+    require(db.in_transaction and schema in ("main", "progress"))
     validate_fence(receipt)
     require(finite(current) and core.event_time(receipt["occurred_at"]) <= current + 5)
     attempt = key(receipt, ATTEMPT_KEYS)
     raw = core.encode(receipt)
+    table = f"{schema}.fences"
+    row = db.execute(f"SELECT receipt FROM {table} WHERE attempt_key=?", (attempt,)).fetchone()
+    if row is not None:
+        require(row[0] == raw)
+        return False
+    require(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_FENCES)
+    source_receipt = key(receipt, ("source", "receipt_id"))
+    require(not db.execute(f"SELECT 1 FROM {table} WHERE source_receipt=?", (source_receipt,)).fetchone())
+    db.execute(f"INSERT INTO {table} VALUES (?,?,?)", (attempt, source_receipt, raw))
+    return True
+
+
+def fence_attempt(path, receipt, current):
+    """Retain an explicit terminal receipt for an exact attempt; no verification or delivery."""
+    validate_fence(receipt)
+    require(finite(current) and core.event_time(receipt["occurred_at"]) <= current + 5)
     with closing(connect(path)) as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT receipt FROM fences WHERE attempt_key=?", (attempt,)).fetchone()
-        if row is not None:
-            require(row[0] == raw)
-            return False
-        require(db.execute("SELECT count(*) FROM fences").fetchone()[0] < MAX_FENCES)
-        source_receipt = key(receipt, ("source", "receipt_id"))
-        require(not db.execute("SELECT 1 FROM fences WHERE source_receipt=?", (source_receipt,)).fetchone())
-        db.execute("INSERT INTO fences VALUES (?,?,?)", (attempt, source_receipt, raw))
+        created = fence_in_transaction(db, receipt, current)
         db.commit()
-        return True
+        return created
 
 
 def finite(value):

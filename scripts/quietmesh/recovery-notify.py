@@ -1138,14 +1138,38 @@ def delivery_cycle(provider: DeliveryProvider, legacy_status_send=None, profile=
                     STATE, SAMPLE, EVENTS, now, time.monotonic)
 
 
+def load_provider_credentials():
+    creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    return ((creds / "origin").read_text().strip(),
+            (creds / "token").read_text().removesuffix("\n"))
+
+
 def sender(profile="concise", policy="normal", minutes=cadence.DEFAULT_MINUTES, milestone_percent=0):
     cadence.interval_seconds(minutes)
     cadence.validate_milestone(milestone_percent)
-    creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
-    origin = (creds / "origin").read_text().strip()
-    token = (creds / "token").read_text().removesuffix("\n")
-    provider = gotify.GotifyProvider(origin, token)
+    provider = gotify.GotifyProvider(*load_provider_credentials())
     delivery_cycle(provider, provider.send_legacy_sample, profile, policy, minutes, milestone_percent)
+
+
+def bounded_canary(state_path, provider):
+    """Explicit one-shot synthetic delivery; no production queue or cursor changes."""
+    with sender_lock(state_path):
+        identifier = str(uuid.uuid4())
+        presentation = {"title": "QuietMesh bounded provider test (synthetic only)",
+                        "body": "No recovery operation completed. Canary ID: " + identifier,
+                        "severity": "info"}
+        print("Synthetic bounded provider attempt:", identifier, flush=True)
+        if provider.send(presentation) is not None:
+            raise gotify.ProviderOutcomeUnknown("unexpected provider response")
+        print("PASS bounded provider HTTP acceptance:", identifier,
+              "; phone receipt requires operator confirmation", flush=True)
+        return identifier
+
+
+def admit_terminal_page(state_path, events_path, progress_path, page, fences, current, profile="concise"):
+    """Dormant trusted-adapter entrypoint: same lock as normal delivery."""
+    with sender_lock(state_path):
+        return sources.admit_page_with_fences(events_path, progress_path, page, fences, current, profile)
 
 
 def provider_self_test():
@@ -1456,11 +1480,35 @@ def progress_state_self_test():
             pass
         else:
             raise ValueError("bounded worker rejection fixture failed")
+        # Exact correlated terminal event + fence + source cursor commit together.
+        terminal_events = Path(directory) / "terminal-events.sqlite3"
+        terminal_progress = Path(directory) / "terminal-progress.sqlite3"
+        stamp = dt.datetime.fromtimestamp(current + 121, dt.timezone.utc).isoformat()
+        receipt = receipt_test_batch(current + 121)["receipts"][0]
+        receipt.update(source=arbitration_sample["source"], operation_id=arbitration_sample["operation_id"],
+                       correlation_id=arbitration_sample["correlation_id"])
+        fence = {name: arbitration_sample[name] for name in progress_state.ATTEMPT_KEYS}
+        fence.update(receipt_id=receipt["receipt_id"], outcome="completed", occurred_at=stamp)
+        page = {"schema": sources.SCHEMA, "source": "fixture.source", "stream": "fixture-stream",
+                "after_cursor": 0, "rows": [{"cursor": 1, "origin": "native",
+                                             "delivery_eligible": True, "receipt": receipt}]}
+        sources.activate(terminal_events, page["source"], page["stream"], 0, stamp, current + 121)
+        terminal_events.chmod(0o600)
+        progress_state.queue(terminal_progress, arbitration_sample, current + 121)
+        result = admit_terminal_page(state_path, terminal_events, terminal_progress,
+                                     page, [fence], current + 121)
+        replay = admit_terminal_page(state_path, terminal_events, terminal_progress,
+                                     page, [fence], current + 121)
+        if (result["created"] != 1 or result["cursor"] != 1 or not replay["replayed"]
+                or progress_state.inspect(terminal_progress)["terminal_fences"] != 1
+                or progress_state.dispatch_one(terminal_progress, sent.append,
+                                               lambda: current + 121, lambda: 100) != "no_ready"):
+            raise ValueError("paired terminal admission fixture failed")
         readiness = progress_state.dispatch_readiness(progress_state.inspect(path))
         if readiness["live_dispatch_enabled"] or readiness["activation_authorized"]:
             raise ValueError("progress activation readiness fixture failed")
 
-    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing, retry, retirement, archive restore, serialized mock dispatch, shared sender arbitration and isolated worker rejection; no production delivery attempted")
+    print("PASS isolated durable progress baselines, concurrent scopes, replay, terminal fence, coalescing, retry, retirement, archive restore, serialized mock dispatch, shared sender arbitration, isolated worker rejection and atomic terminal fence/admission; no production delivery attempted")
 
 
 def readiness_self_test():
@@ -1506,6 +1554,9 @@ if __name__ == "__main__":
             require_state_mount()
             previous = read_shadow_checkpoint(SHADOW)
             print(json.dumps(asyncio.run(query_terminal_journal(previous, cutover=True)), indent=2))
+        elif sys.argv[1:] == ["bounded-provider-canary"]:
+            require_state_mount()
+            bounded_canary(STATE, gotify.BoundedGotifyProvider(*load_provider_credentials()))
         elif sys.argv[1:] == ["progress-state-self-test"]:
             progress_state_self_test()
         elif sys.argv[1:] == ["progress-self-test"]:
@@ -1631,6 +1682,6 @@ if __name__ == "__main__":
         else:
             raise ValueError("invalid mode")
     except Exception as exc:  # noqa: BLE001 - process boundary must not log credentials or payloads.
-        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test") else "unknown"
+        action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)

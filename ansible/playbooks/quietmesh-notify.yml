@@ -10,6 +10,7 @@
     notify_units:
       - quietmesh-notify-sample.service
       - quietmesh-notify-send.service
+      - quietmesh-notify-canary.service
       - quietmesh-notify-sample.timer
       - quietmesh-notify-send.timer
   tasks:
