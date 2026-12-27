@@ -315,5 +315,133 @@ class ProgressStateTests(unittest.TestCase):
         self.assertTrue(state.settle(self.path, self.first, claim["token"], NOW + 1, True))
         self.assertEqual(state.inspect(self.path)["state"], "ready")
 
+    def test_serialized_dispatch_persists_claim_before_provider_and_accepts(self):
+        self.baseline()
+        state.queue(self.path, self.second, NOW, milestone_percent=10)
+        sent = []
+
+        def provider(presentation):
+            with closing(sqlite3.connect(self.path, timeout=0)) as competing:
+                row = competing.execute("SELECT attempts,token FROM pending").fetchone()
+                self.assertEqual(row[0], 1)
+                self.assertIsNotNone(row[1])
+                with self.assertRaises(sqlite3.OperationalError):
+                    competing.execute("BEGIN IMMEDIATE")
+            sent.append(presentation)
+
+        result = state.dispatch_one(self.path, provider, lambda: NOW, lambda: 100,
+                                    milestone_percent=10)
+        self.assertEqual(result, "accepted")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("30%", sent[0]["body"])
+        self.assertEqual(state.inspect(self.path)["pending_scopes"], 0)
+        self.assertEqual(state.record(self.path, self.second, NOW)["preview"]["decision"], "unchanged")
+
+    def test_dispatch_fence_between_claim_and_transport(self):
+        state.queue(self.path, self.first, NOW)
+        original = state.claim
+
+        def claim_then_fence(*args):
+            result = original(*args)
+            state.fence_attempt(self.path, receipt(self.first), NOW)
+            return result
+
+        sent = []
+        with patch.object(state, "claim", side_effect=claim_then_fence):
+            self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: NOW, lambda: 100),
+                             "claim_suppressed")
+        self.assertEqual(sent, [])
+        self.assertEqual(state.inspect(self.path)["fenced_pending_scopes"], 1)
+
+    def test_dispatch_retirement_between_claim_and_transport(self):
+        state.queue(self.path, self.first, NOW)
+        original = state.claim
+
+        def claim_then_retire(*args):
+            result = original(*args)
+            state.retire_scope(self.path, self.retirement(self.first), NOW)
+            return result
+
+        sent = []
+        with patch.object(state, "claim", side_effect=claim_then_retire):
+            self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: NOW, lambda: 100),
+                             "claim_suppressed")
+        self.assertEqual(sent, [])
+
+    def test_ambiguous_provider_failure_retries_after_backoff(self):
+        state.queue(self.path, self.first, NOW)
+        sent = []
+
+        def fail(presentation):
+            sent.append(presentation)
+            raise TimeoutError("private fixture")
+
+        self.assertEqual(state.dispatch_one(self.path, fail, lambda: NOW, lambda: 100),
+                         "provider_outcome_unknown")
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: NOW + 59, lambda: 100),
+                         "no_ready")
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: NOW + 60, lambda: 100),
+                         "accepted")
+        self.assertEqual(sent[0], sent[1])
+
+    def test_dispatch_late_return_never_accepts_and_clock_rollback_holds(self):
+        state.queue(self.path, self.first, NOW)
+        sent = []
+        wall = iter((NOW, NOW, NOW + 1))
+        mono = iter((100, 100, 130))
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: next(wall), lambda: next(mono)),
+                         "provider_outcome_unknown")
+        self.assertEqual(state.inspect(self.path)["pending_scopes"], 1)
+        wall = iter((NOW + 60, NOW + 59))
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: next(wall), lambda: 100),
+                         "claim_window_insufficient")
+        self.assertEqual(len(sent), 1)
+
+    def test_dispatch_unsafe_start_window_no_send(self):
+        state.queue(self.path, self.first, NOW)
+        sent = []
+        wall = iter((NOW, NOW + 11))
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: next(wall), lambda: 100),
+                         "claim_window_insufficient")
+        self.assertEqual(sent, [])
+
+    def test_dispatch_rechecks_freshness_and_provider_contract(self):
+        near_expiry = observation(10, 1, NOW - 299)
+        state.queue(self.path, near_expiry, NOW)
+        sent = []
+        wall = iter((NOW, NOW + 2))
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: next(wall), lambda: 100),
+                         "claim_suppressed")
+        self.assertEqual(sent, [])
+        state.queue(self.path, self.second, NOW + 60)
+        self.assertEqual(state.dispatch_one(self.path, lambda _: True, lambda: NOW + 60, lambda: 100),
+                         "provider_outcome_unknown")
+        self.assertEqual(state.inspect(self.path)["pending_scopes"], 1)
+
+    def test_dispatch_post_acceptance_commit_failure_keeps_retry_claim(self):
+        state.queue(self.path, self.first, NOW)
+        sent = []
+        original = state.accept_in_transaction
+
+        def interrupted(*args):
+            original(*args)
+            raise OSError("fixture interruption before commit")
+
+        with patch.object(state, "accept_in_transaction", side_effect=interrupted), self.assertRaises(OSError):
+            state.dispatch_one(self.path, sent.append, lambda: NOW, lambda: 100)
+        self.assertEqual(state.inspect(self.path)["pending_scopes"], 1)
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: NOW + 60, lambda: 100), "accepted")
+        self.assertEqual(len(sent), 2)
+
+    def test_dispatch_no_state_creation_or_quiet_send(self):
+        sent = []
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: NOW, lambda: 100), "no_ready")
+        self.assertFalse(self.path.exists())
+        self.assertFalse(state.dispatch_readiness(state.inspect(self.path))["activation_authorized"])
+        state.queue(self.path, self.first, NOW)
+        self.assertEqual(state.dispatch_one(self.path, sent.append, lambda: NOW, lambda: 100,
+                                            delivery_policy="quiet"), "no_ready")
+        self.assertEqual(sent, [])
+
     def test_self_test(self):
         notify.progress_state_self_test()

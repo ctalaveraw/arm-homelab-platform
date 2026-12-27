@@ -163,6 +163,30 @@ class JournalAuditTests(unittest.TestCase):
 
 
 class CutoverReviewTests(unittest.TestCase):
+    def test_p0_capture_terminal_projection_is_observation_only(self):
+        initial = audit.JournalAudit()
+        initial.accept(page(0))
+        baseline = audit.checkpoint_from_report(initial.report())
+        accepted, uncertain = row(1), row(2)
+        for item in (accepted, uncertain):
+            item.update(producer="controller-native", operation="capture02",
+                        run_id=f"{item['cursor'] + 10:064x}", work_id=f"{item['cursor'] + 20:064x}")
+        accepted.update(outcome="accepted", verification="pass", credential_cleanup="pass",
+                        scratch_cleanup="pass", evidence_count=3)
+        uncertain.update(outcome="uncertain", verification="unknown", credential_cleanup="unknown",
+                         scratch_cleanup="unknown", evidence_count=1)
+        candidate = dict(page(2), rows=[accepted, uncertain], published_at="2026-12-26T00:01:00Z")
+        state = audit.JournalAudit(baseline)
+        state.accept(candidate)
+        review = state.cutover_review(audit.utc(candidate["published_at"]).timestamp())
+        self.assertEqual(review["native_report_classes"]["accepted_checks_reported_clear"], 1)
+        self.assertEqual(review["native_report_classes"]["uncertain"], 1)
+        self.assertEqual(review["candidate_initial_cursor"], 2)
+        self.assertEqual(review["events_enqueued"], 0)
+        self.assertFalse(review["producer_contract_eligible"])
+        self.assertFalse(review["activation_authorized"])
+        self.assertFalse(review["delivery_eligible"])
+
     def test_full_review_classifies_without_activating(self):
         initial = audit.JournalAudit()
         initial.accept(page(0))

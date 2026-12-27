@@ -16,10 +16,12 @@ from contextlib import closing
 import notification_core as core
 import notification_policy as policy
 import notification_progress as progress
+from notification_provider import validate_presentation
 
 VERSION = 3
 MAX_ATTEMPTS = 4
 CLAIM_SECONDS = 30
+MIN_DISPATCH_SECONDS = 20
 ELIGIBLE = ("routine_eligible", "milestone_eligible")
 MAX_SCOPES = 256
 MAX_FENCES = 256
@@ -420,17 +422,91 @@ def settle(path, observation, token, current, provider_accepted):
         require(active is not None and active == token and item == observation
                 and lease_until - CLAIM_SECONDS <= current < lease_until)
         if provider_accepted:
-            require(not fenced(db, attempt) and not retired(db, scope))
-            row = row_for(db, scope, attempt)
-            require(row is not None and row[0] == observation)
-            require(row[3] is None or current >= row[3])
-            db.execute("UPDATE scopes SET accepted=?,last_accepted_at=? WHERE scope=?",
-                       (core.encode(observation), current, scope))
-            db.execute("DELETE FROM pending WHERE scope=?", (scope,))
+            accept_in_transaction(db, scope, attempt, observation, current)
         else:
             db.execute("UPDATE pending SET token=NULL,lease_until=NULL WHERE scope=?", (scope,))
         db.commit()
         return provider_accepted
+
+
+def accept_in_transaction(db, scope, attempt, observation, current):
+    require(not fenced(db, attempt) and not retired(db, scope))
+    row = row_for(db, scope, attempt)
+    require(row is not None and row[0] == observation)
+    require(row[3] is None or current >= row[3])
+    db.execute("UPDATE scopes SET accepted=?,last_accepted_at=? WHERE scope=?",
+               (core.encode(observation), current, scope))
+    db.execute("DELETE FROM pending WHERE scope=?", (scope,))
+
+
+def dispatch_one(path, send, wall_clock, monotonic_clock, delivery_policy="normal",
+                 minutes=policy.DEFAULT_MINUTES, milestone_percent=0, profile="concise"):
+    """Trusted caller only: serialize one provider attempt with state mutations.
+
+    The retry claim commits before transport. Reacquire the database write
+    lock, revalidate the claim and current eligibility, then keep the lock
+    through provider I/O and settlement. All state writers use BEGIN IMMEDIATE.
+    A provider must implement bounded I/O and never internally retry or call
+    state mutators. A late/failed/ambiguous result cannot mark acceptance.
+    No production caller is enabled by this primitive.
+    """
+    require(callable(send) and callable(wall_clock) and callable(monotonic_clock))
+    claimed_at = wall_clock()
+    claimed_mono = monotonic_clock()
+    require(finite(claimed_at) and finite(claimed_mono))
+    claimed = claim(path, claimed_at, delivery_policy, minutes, milestone_percent, profile)
+    if claimed is None:
+        return "no_ready"
+    observation = claimed["observation"]
+    scope, attempt = (key(observation, fields) for fields in (progress.IDENTITY, ATTEMPT_KEYS))
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        raw = db.execute("SELECT observation,attempts,next_at,token,lease_until FROM pending WHERE scope=?",
+                         (scope,)).fetchone()
+        if raw is None or fenced(db, attempt) or retired(db, scope):
+            return "claim_suppressed"
+        item, attempts, _, token, lease_until = pending_row(raw)
+        if (item != observation or token != claimed["token"] or attempts != claimed["attempt"]
+                or lease_until != claimed["lease_until"]):
+            return "claim_superseded"
+        started = wall_clock()
+        started_mono = monotonic_clock()
+        require(finite(started) and finite(started_mono))
+        if (started < claimed_at or started_mono < claimed_mono
+                or lease_until - started < MIN_DISPATCH_SECONDS
+                or CLAIM_SECONDS - (started_mono - claimed_mono) < MIN_DISPATCH_SECONDS):
+            return "claim_window_insufficient"
+        row = row_for(db, scope, attempt)
+        require(row is not None)
+        latest, prior, accepted, last_at = row
+        if latest != observation:
+            return "claim_superseded"
+        preview = evaluate(latest, prior, accepted, last_at, started,
+                           delivery_policy, minutes, milestone_percent)
+        if preview["decision"] not in ELIGIBLE:
+            return "claim_suppressed"
+        presentation = validate_presentation(progress.render_preview(preview, profile))
+        try:
+            response = send(presentation)
+        except Exception:  # noqa: BLE001 - provider exception may contain secrets; outcome is ambiguous.
+            return "provider_outcome_unknown"
+        finished = wall_clock()
+        finished_mono = monotonic_clock()
+        if (response is not None or not finite(finished) or not finite(finished_mono) or finished < started
+                or finished_mono < started_mono or finished >= lease_until
+                or finished_mono - claimed_mono >= CLAIM_SECONDS):
+            return "provider_outcome_unknown"
+        accept_in_transaction(db, scope, attempt, observation, finished)
+        db.commit()
+        return "accepted"
+
+
+def dispatch_readiness(inventory):
+    """Read-only deployment posture; not a trusted producer or activation decision."""
+    return {"state": "dormant", "producer_contract_eligible": False,
+            "activation_authorized": False, "live_dispatch_enabled": False,
+            "progress_state": inventory["state"],
+            "pending_scopes": inventory["pending_scopes"]}
 
 
 def observation_digest(item):
