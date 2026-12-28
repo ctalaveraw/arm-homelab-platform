@@ -319,7 +319,17 @@ revision locally without contacting Gotify or printing raw values. Other
 platform credentials, tunnel tokens and PBS authentication are out of scope.
 
 Use a separately installed and reviewed native `age` binary on controller
-and workstation. On the workstation, the owner generates and protects a native
+and workstation. On Debian/Ubuntu, the package named `age` supplies both
+`/usr/bin/age` and `/usr/bin/age-keygen`; there is no separate
+`age-keygen` package. Check `apt-cache policy age` and
+`apt-get -s install --no-install-recommends age` before approving the
+package installation; do not run a general upgrade. Confirm both absolute
+binary paths, version and package ownership afterwards. A missing binary
+is a HOLD before checkpoint capture or credential access. Reuse an existing
+private owner identity rather than replacing it after a failed invocation.
+The native-custody CI workflow requires a real synthetic age encrypt/decrypt,
+full package and disposable readback on both x86-64 and ARM64 runners; it
+does not establish the installed host versions or real-owner key custody. On the workstation, the owner generates and protects a native
 age identity, stores its recovery copy independently, and transfers **only
 the public recipient** to the controller. Never place the private identity
 on the controller, inside the PBS input or in Git. Treat recipient validation
