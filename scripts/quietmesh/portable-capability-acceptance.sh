@@ -44,6 +44,12 @@ if [[ -f tests/test_reviewed_source_rows.py ]]; then
 else
     echo 'Reviewed source-row suite absent on this earlier reviewed commit; not accepted'
 fi
+if [[ -f tests/test_local_unit_bindings.py ]]; then
+    python3 -B -m unittest discover -s tests -p test_local_unit_bindings.py -v
+    python3 -B -m unittest discover -s tests -p test_managed_source_bindings.py -v
+else
+    echo 'Native target binding suite absent on this earlier reviewed commit; not accepted'
+fi
 python3 -B -m gateway.portable_benchmark --attempts 3
 python3 -B -m gateway.portable_bundle build "$tmp/review.pyz"
 python3 -B -m gateway.portable_bundle verify "$tmp/review.pyz"
