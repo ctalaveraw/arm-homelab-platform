@@ -113,7 +113,7 @@ class DisasterHandoffTests(unittest.TestCase):
             verified = pbs.verify(restored, result["receipt_sha256"], self.identity)
             self.assertEqual(verified["terminal_cursor"], 1)
             self.assertFalse(verified["pbs_snapshot_verified"])
-            self.assertEqual(set(item.name for item in restored.iterdir()), {"checkpoint.tar", "credentials.age", "receipt.json"})
+            self.assertEqual({item.name for item in restored.iterdir()}, {"checkpoint.tar", "credentials.age", "receipt.json"})
             with self.assertRaises(FileExistsError):
                 pbs.prepare(tar, packed["tar_sha256"], self.manifest, self.capsule,
                             self.capsule_sha, self.identity, output)
