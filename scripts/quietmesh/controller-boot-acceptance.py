@@ -55,12 +55,31 @@ def notify(action):
                               "/usr/bin/python3", "-IB", PROGRAM, action))
 
 
+def timer_trigger(unit):
+    # systemctl may render a monotonic timer property as a human duration.
+    # Read the typed systemd D-Bus uint64 in microseconds instead.
+    service = "org.freedesktop.systemd1"
+    manager = "/org/freedesktop/systemd1"
+    raw = command("/usr/bin/busctl", "--system", "call", service, manager,
+                  service + ".Manager", "GetUnit", "s", unit)
+    path = re.fullmatch(r'o "(/org/freedesktop/systemd1/unit/[A-Za-z0-9_]+)"', raw)
+    require(path is not None, "timer unit identity")
+    raw = command("/usr/bin/busctl", "--system", "get-property", service, path.group(1),
+                  service + ".Timer", "LastTriggerUSecMonotonic")
+    match = re.fullmatch(r"t ([0-9]{1,20})", raw)
+    require(match is not None and int(match.group(1)) < 2**64, "timer monotonic type")
+    return match.group(1)
+
+
 def properties(unit):
     names = ("ActiveState", "UnitFileState", "Result", "ExecMainStatus",
-             "ExecMainStartTimestampMonotonic", "NRestarts", "LastTriggerUSecMonotonic")
+             "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic", "NRestarts")
     raw = command("/usr/bin/systemctl", "show", unit, *("-p" + n for n in names))
     values = dict(line.split("=", 1) for line in raw.splitlines())
-    return {k: values[k] for k in names if k in values}
+    result = {k: values[k] for k in names if k in values}
+    if unit in TIMERS:
+        result["LastTriggerUSecMonotonic"] = timer_trigger(unit)
+    return result
 
 
 def project(route, report):
@@ -110,7 +129,7 @@ def capture(release, platform, mount_uuid):
     require(Path("/run/quietmesh-mcp/release").read_text().strip() == RELEASE_ROOT + release,
             "release pin mismatch")
     require(command("/usr/bin/findmnt", "-rn", "-T", "/srv/storage/state/services",
-                    "-o", "FSTYPE,UUID") == "ext4 " + mount_uuid, "state mount mismatch")
+                    "-t", "ext4", "-o", "FSTYPE,UUID") == "ext4 " + mount_uuid, "state mount mismatch")
     require(not command("/usr/bin/systemctl", "--failed", "--no-legend", "--plain"),
             "failed units present")
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -143,7 +162,7 @@ def validate(receipt):
         u = units[unit]
         require(u["ActiveState"] == "inactive" and u["Result"] == "success"
                 and u["ExecMainStatus"] == "0"
-                and int(u["ExecMainStartTimestampMonotonic"]) > 0,
+                and 0 < int(u["ExecMainStartTimestampMonotonic"]) <= int(u["ExecMainExitTimestampMonotonic"]),
                 "oneshot not successfully finished this boot")
     for unit in TIMERS:
         require(int(units[unit]["LastTriggerUSecMonotonic"]) > 0,
