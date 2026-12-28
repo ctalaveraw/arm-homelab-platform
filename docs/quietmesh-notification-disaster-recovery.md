@@ -195,3 +195,72 @@ Older v1-only readers cannot review v2; keep a compatible reviewer with the
 archive, not production credentials. V1 remains readable by the new verifier.
 The active Gotify sender and timer templates are unchanged. No new backup
 target or route is automatically activated.
+
+## Portable custody transfer and PBS preparation
+
+The offline custody tool `scripts/quietmesh/notification_custody.py` packages
+an **already captured** pair or full checkpoint and verifies the transferred
+tar independently. It does not discover hosts, use provider credentials,
+install services, mount a target, talk to PBS or take another live snapshot.
+There is no automatic backup or restore activation in this workflow.
+
+Use the reviewed repository checkout on the machine that already holds the
+archive. The source directory and existing destination directory must be
+private, owned by the executing user (0700 directories, 0600 regular files).
+Use absolute canonical paths. The output must not exist; it is published only
+after byte verification and an isolated restore rehearsal. Do not use the
+live database directory as the source.
+
+For a pair-only archive:
+
+    python3 -IB scripts/quietmesh/notification_custody.py pack-pair \
+      "$PAIR_DIR" "$PRIVATE_TRANSFER_DIR/pair.tar"
+
+For a complete v1 or v2 checkpoint, use the separately retained manifest
+digest from its original capture:
+
+    python3 -IB scripts/quietmesh/notification_custody.py pack-full \
+      "$CHECKPOINT_DIR" "$PRIVATE_TRANSFER_DIR/checkpoint.tar" "$MANIFEST_SHA256"
+
+Keep the reported `tar_sha256` separately from the tar itself. The two
+formats are intentionally different. A pair cannot be promoted to a full
+checkpoint by repacking it. Full includes paired state, producer journal
+and stream identity, approvals and publication evidence; v2 additionally
+includes the route history and sampled-state presence/absence. An
+independently pinned root route control record and provider credential
+custody remain separate. No secret slots are exported by this tool; event
+records may still be sensitive.
+
+Transfer the tar through the existing approved private mechanism (e.g. SSH
+to EliteBook). On the receiving machine, ensure the tar is owned by the
+executing user, mode 0600, and single-linked. From a reviewed checkout:
+
+    python3 -IB scripts/quietmesh/notification_custody.py pair \
+      "$RECEIVED_TAR" "$TAR_SHA256" "$PAIR_NAME"
+
+or:
+
+    python3 -IB scripts/quietmesh/notification_custody.py full \
+      "$RECEIVED_TAR" "$TAR_SHA256" "$MANIFEST_SHA256"
+
+The verifier reads the exact pinned bytes into disposable private scratch;
+it accepts only an uncompressed tar with the named archive root and allowed
+regular files, rejects path traversal, links, duplicates and unexpected
+files, and performs existing hash, SQLite, source/fence and (for v2) route
+semantic checks. It rejects nonzero trailing data, never uses generic tar
+extraction and does not modify the input. Use the pack commands for the
+supported format; richer tar metadata such as PAX headers may hold.
+Allow temporary space for the tar copy, unpacked state and disposable DB
+rehearsal. Retain the original independent archive until custody is accepted.
+
+The existing EliteBook pair-only transfer remains valid; it does not need
+to be repeated for controller maintenance closure. A full checkpoint still
+requires an approved capture target and compatible producer/approval data.
+Do not weaken independent-mounted-target admission to create one on the
+controller. PBS integration can later use the same immutable tar and
+separately retained digest as a backup input under the reviewed storage
+owner's namespace, followed by a restore to private scratch and the same
+offline verification. No PBS datastore, credentials, retention/prune
+policy or recurring job is created by this change. Integrity and logical
+rehearsal do not establish encryption, independent physical custody,
+producer freshness, phone receipt or permission to restore production.
