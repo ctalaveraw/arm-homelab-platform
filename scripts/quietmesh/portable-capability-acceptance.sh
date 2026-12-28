@@ -38,8 +38,17 @@ if [[ -f tests/test_portable_reviewed_exports.py ]]; then
 else
     echo 'Reviewed export and process topology suite absent on this earlier reviewed commit; not accepted'
 fi
+if [[ -f tests/test_reviewed_source_rows.py ]]; then
+    python3 -B -m unittest discover -s tests -p test_reviewed_source_rows.py -v
+    python3 -B -m gateway.reviewed_source_rows manifest --service docker_readonly
+else
+    echo 'Reviewed source-row suite absent on this earlier reviewed commit; not accepted'
+fi
 python3 -B -m gateway.portable_benchmark --attempts 3
 python3 -B -m gateway.portable_bundle build "$tmp/review.pyz"
 python3 -B -m gateway.portable_bundle verify "$tmp/review.pyz"
 python3 -B "$tmp/review.pyz" legacy inventory --service openwrt_readonly
+if [[ -f gateway/reviewed_source_rows.py ]]; then
+    python3 -B "$tmp/review.pyz" source-rows manifest --service repo_readonly
+fi
 echo 'PASS offline reviewed portable suites; no live rollout or authorization changes'
