@@ -10,7 +10,7 @@ import os
 import re
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 FILES = {
@@ -30,6 +30,10 @@ REQUIRED = {"host_observe.py", "upgrade-host-observer"}
 LIMIT = 2 * 1024 * 1024
 HEX = re.compile(r"[a-f0-9]{64}")
 SHA = re.compile(r"[a-f0-9]{40}")
+ENGINEERING_FLOORS = {
+    "/srv/recovery/pve01/engineering": 40 * 1024**3,
+    "/srv/recovery/pbs01/engineering": 8 * 1024**3,
+}
 
 
 def need(ok, reason):
@@ -114,7 +118,17 @@ def mount_id(fd):
     return rows[0]
 
 
+def capacity_floor(path, vfs):
+    need(path in ENGINEERING_FLOORS, "approved engineering role required")
+    need(
+        vfs.f_bavail * vfs.f_frsize >= ENGINEERING_FLOORS[path]
+        and vfs.f_favail >= 1024,
+        "capacity floor",
+    )
+
+
 def admit(fd, path, uuid):
+    need(path in ENGINEERING_FLOORS, "approved engineering role required")
     need(re.fullmatch(r"[a-f0-9-]{36}", uuid), "UUID shape")
     info = os.fstat(fd)
     block = os.stat("/dev/disk/by-uuid/" + uuid)
@@ -145,11 +159,52 @@ def admit(fd, path, uuid):
                 "root mount",
             )
     need(found_root, "root mount absent")
-    vfs = os.fstatvfs(fd)
+    capacity_floor(path, os.fstatvfs(fd))
+
+
+def prepare_engineering(destination, uuid, expected, role):
+    """Provision only the approved engineering role; never a coordination lock."""
+    need(os.geteuid() == 0 and os.uname().nodename == expected, "host custody")
     need(
-        vfs.f_bavail * vfs.f_frsize >= 40 * 1024**3 and vfs.f_favail >= 1024,
-        "capacity floor",
+        role == "pbs01" and destination == "/srv/recovery/pbs01/engineering",
+        "PBS engineering role required",
     )
+    # Validate the existing /srv mount before making any directory.
+    created = []
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as stack:
+        fd = stack.enter_context(directory("/srv"))
+        admit(fd, destination, uuid)
+        path = "/srv"
+        for part in ("recovery", "pbs01", "engineering"):
+            path += "/" + part
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                # Existing ancestors are never repaired, chowned or replaced.
+                os.mkdir(part, 0o700 if part == "engineering" else 0o755, dir_fd=fd)
+                created.append(path)
+                os.fsync(fd)
+                child = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, child)
+            info = os.fstat(child)
+            need(
+                info.st_uid == 0 and not info.st_mode & 0o022, "untrusted path ancestor"
+            )
+            admit(child, destination, uuid)
+            fd = child
+    return {
+        "schema": "quietmesh.native-engineering-prep.v1",
+        "role": role,
+        "root_uuid": uuid,
+        "destination": destination,
+        "created": created,
+        "free_floor_bytes": ENGINEERING_FLOORS[destination],
+        "activated": False,
+        "lock_created": False,
+        "execution_authorized": False,
+        "release_authorized": False,
+    }
 
 
 def write_file(fd, name, data):
@@ -255,13 +310,26 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source")
     mode.add_argument("--verify-revision")
+    mode.add_argument("--prepare-engineering", action="store_true")
     parser.add_argument("--destination", required=True)
-    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--manifest-sha256")
     parser.add_argument("--root-uuid", required=True)
     parser.add_argument("--expected-host", required=True)
     parser.add_argument("--role", required=True, choices=("pve01", "pbs01"))
     args = parser.parse_args()
     try:
+        if args.prepare_engineering:
+            need(args.manifest_sha256 is None, "prepare mode has no manifest")
+            print(
+                json.dumps(
+                    prepare_engineering(
+                        args.destination, args.root_uuid, args.expected_host, args.role
+                    ),
+                    sort_keys=True,
+                )
+            )
+            return
+        need(args.manifest_sha256 is not None, "manifest required")
         common = (
             args.destination,
             args.manifest_sha256,

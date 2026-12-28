@@ -5,6 +5,7 @@ import importlib.util
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 PATH = Path(__file__).resolve().parents[2] / "quietmesh" / "native-release-stage.py"
@@ -14,6 +15,98 @@ SPEC.loader.exec_module(MODULE)
 
 
 class NativeStageTests(unittest.TestCase):
+    def test_role_specific_capacity(self):
+        pbs = "/srv/recovery/pbs01/engineering"
+        pve = "/srv/recovery/pve01/engineering"
+
+        def sample(gib, inodes=1024):
+            return SimpleNamespace(
+                f_bavail=gib * 1024**2, f_frsize=1024, f_favail=inodes
+            )
+
+        MODULE.capacity_floor(pbs, sample(21))
+        MODULE.capacity_floor(pbs, sample(8))
+        MODULE.capacity_floor(pve, sample(40))
+        for role, free, inodes in (
+            (pbs, 7, 1024),
+            (pbs, 21, 1023),
+            (pve, 21, 1024),
+            ("/srv/backup", 99, 1024),
+        ):
+            with self.assertRaises(ValueError):
+                MODULE.capacity_floor(role, sample(free, inodes))
+
+    def test_prepare_refuses_other_role_and_wrong_host(self):
+        with (
+            patch.object(MODULE.os, "geteuid", return_value=0),
+            patch.object(
+                MODULE.os, "uname", return_value=SimpleNamespace(nodename="pbs")
+            ),
+            patch.object(MODULE.os, "mkdir") as mkdir,
+        ):
+            for path, host, role in (
+                ("/srv/recovery/pve01/engineering", "pbs", "pve01"),
+                ("/srv/recovery/pbs01/control", "pbs", "pbs01"),
+                ("/srv/recovery/pbs01/engineering", "other", "pbs01"),
+            ):
+                with self.assertRaises(ValueError):
+                    MODULE.prepare_engineering(path, "uuid", host, role)
+            mkdir.assert_not_called()
+
+    def test_prepare_checks_mount_before_creation_and_never_creates_lock(self):
+        from contextlib import nullcontext
+
+        root = "/srv/recovery/pbs01/engineering"
+        with (
+            patch.object(MODULE.os, "geteuid", return_value=0),
+            patch.object(
+                MODULE.os, "uname", return_value=SimpleNamespace(nodename="pbs")
+            ),
+            patch.object(MODULE, "directory", return_value=nullcontext(10)),
+            patch.object(MODULE, "admit", side_effect=ValueError("wrong mount")),
+            patch.object(MODULE.os, "mkdir") as mkdir,
+        ):
+            with self.assertRaises(ValueError):
+                MODULE.prepare_engineering(root, "uuid", "pbs", "pbs01")
+            mkdir.assert_not_called()
+        with (
+            patch.object(MODULE.os, "geteuid", return_value=0),
+            patch.object(
+                MODULE.os, "uname", return_value=SimpleNamespace(nodename="pbs")
+            ),
+            patch.object(MODULE, "directory", return_value=nullcontext(10)),
+            patch.object(MODULE, "admit") as admit,
+            patch.object(
+                MODULE.os,
+                "open",
+                side_effect=[
+                    FileNotFoundError,
+                    11,
+                    FileNotFoundError,
+                    12,
+                    FileNotFoundError,
+                    13,
+                ],
+            ),
+            patch.object(
+                MODULE.os,
+                "fstat",
+                return_value=SimpleNamespace(st_uid=0, st_mode=0o700),
+            ),
+            patch.object(MODULE.os, "mkdir") as mkdir,
+            patch.object(MODULE.os, "close"),
+            patch.object(MODULE.os, "fsync"),
+        ):
+            result = MODULE.prepare_engineering(root, "uuid", "pbs", "pbs01")
+            self.assertEqual(
+                [c.args[0] for c in mkdir.call_args_list],
+                ["recovery", "pbs01", "engineering"],
+            )
+            self.assertEqual(admit.call_count, 4)
+            self.assertFalse(result["lock_created"])
+            self.assertFalse(result["activated"])
+            self.assertFalse(result["execution_authorized"])
+
     def test_manifest(self):
         good = {
             "revision": "a" * 40,
