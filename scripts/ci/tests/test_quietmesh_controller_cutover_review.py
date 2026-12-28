@@ -29,3 +29,12 @@ class DependencyReviewTests(unittest.TestCase):
         rows = module.module_rows(Path("/release"), read=read)
         self.assertEqual(rows[1]["state"], "missing_release_module")
         self.assertFalse(rows[0]["installed_matches"])
+
+    def test_access_denial_distinct_from_missing(self):
+        def read(path):
+            if path.name == "eligible_publish.py":
+                raise PermissionError()
+            return b"content"
+
+        rows = module.module_rows(Path("/release"), read=read)
+        self.assertEqual(rows[1]["state"], "release_access_denied")
