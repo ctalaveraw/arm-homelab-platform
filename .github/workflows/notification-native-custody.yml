@@ -1,0 +1,47 @@
+---
+name: Notification native custody
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/quietmesh/**'
+      - 'scripts/ci/tests/test_quietmesh_notification_disaster_handoff.py'
+      - 'scripts/ci/tests/test_quietmesh_notification_checkpoint_review.py'
+      - '.github/workflows/notification-native-custody.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/quietmesh/**'
+      - 'scripts/ci/tests/test_quietmesh_notification_disaster_handoff.py'
+      - 'scripts/ci/tests/test_quietmesh_notification_checkpoint_review.py'
+      - '.github/workflows/notification-native-custody.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-custody:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      QUIETMESH_REQUIRE_NATIVE_AGE: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install native age on disposable runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
+          test -x /usr/bin/age
+          test -x /usr/bin/age-keygen
+          /usr/bin/age --version
+      - name: Rehearse encrypted checkpoint with synthetic credentials
+        run: |
+          python3 -m unittest discover -s scripts/ci/tests \
+            -p test_quietmesh_notification_disaster_handoff.py -v

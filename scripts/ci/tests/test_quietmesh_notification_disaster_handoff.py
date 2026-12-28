@@ -2,6 +2,7 @@
 # ruff: noqa: I001
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -88,6 +89,8 @@ class DisasterHandoffTests(unittest.TestCase):
 
     def test_native_age_roundtrip_if_installed(self):
         if not (Path(credentials.AGE).is_file() and shutil.which("age-keygen")):
+            if os.environ.get("QUIETMESH_REQUIRE_NATIVE_AGE") == "1":
+                self.fail("native age binaries required by custody CI")
             self.skipTest("native age binaries not available; no crypto acceptance claimed")
         key = self.root / "real-fixture-key"
         subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
@@ -99,6 +102,26 @@ class DisasterHandoffTests(unittest.TestCase):
         digest = credentials.publish_ciphertext(output, ciphertext)
         result = credentials.verify(output, digest, key, self.manifest, self.route)
         self.assertTrue(result["decryption_rehearsed"])
+        # Reuse real ciphertext in a full private package and disposable readback.
+        tar = self.root / "native-transfer.tar"
+        packed = custody.pack(self.bundle, tar, self.manifest)
+        package = self.root / "native-pbs-input"
+        report = pbs.prepare(tar, packed["tar_sha256"], self.manifest, output,
+                             digest, key, package)
+        restored = self.root / "native-readback"
+        shutil.copytree(package, restored)
+        verified = pbs.verify(restored, report["receipt_sha256"], key)
+        self.assertEqual(verified["state"], "pbs_package_rehearsed")
+        self.assertFalse(verified["pbs_contacted"])
+        self.assertFalse(verified["production_restore_authorized"])
+        self.assertEqual({item.name for item in restored.iterdir()},
+                         {"checkpoint.tar", "credentials.age", "receipt.json"})
+        wrong_key = self.root / "wrong-native-key"
+        subprocess.run(["age-keygen", "-o", str(wrong_key)], check=True, capture_output=True)
+        wrong_key.chmod(0o600)
+        with self.assertRaises(subprocess.CalledProcessError):
+            pbs.verify(restored, report["receipt_sha256"], wrong_key)
+        self.assertNotIn(self.token, (restored / "credentials.age").read_bytes())
 
     def test_pbs_package_prepare_and_restored_verification(self):
         tar = self.root / "transfer.tar"
