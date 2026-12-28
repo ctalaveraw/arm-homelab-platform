@@ -78,21 +78,56 @@ def system(*args):
     ).stdout.strip()
 
 
-def state(role="pve"):
+def state(role="pve", *, include_raw=False):
     need(
         system("is-active", TIMER) == "active"
         and system("is-enabled", TIMER) == "enabled",
         "timer is not active/enabled",
     )
     result = system("show", SERVICE, "--property=ExecStart", "--value")
-    need(
-        re.search(
-            rf"argv\[\]=/usr/bin/python3 -I /usr/local/libexec/quietmesh-observe\.py {role}(?: --lvm)?\s*;",
-            result,
-        ),
-        "unexpected collector command",
+    policy = execstart_policy(result, role)
+    return (policy, result) if include_raw else policy
+
+
+def execstart_policy(record, role):
+    """Compare the exact static command, not systemd's last-execution metadata."""
+    need(role in ("pve", "pbs"), "invalid collector role")
+    match = re.fullmatch(
+        r"\{\s*path=/usr/bin/python3\s*;\s*"
+        rf"argv\[\]=(?P<argv>/usr/bin/python3 -I /usr/local/libexec/quietmesh-observe\.py {role}(?: --lvm)?)\s*;\s*"
+        r"ignore_errors=no\s*;\s*"
+        r"start_time=\[[^\]\r\n]*\]\s*;\s*"
+        r"stop_time=\[[^\]\r\n]*\]\s*;\s*"
+        r"pid=[0-9]+\s*;\s*code=[^;{}\r\n]*;\s*status=[^;{}\r\n]*\s*\}",
+        record,
     )
-    return result
+    need(match is not None, "unexpected collector command")
+    return match.group("argv")
+
+
+def failure_label(exc):
+    # Do not print subprocess command arguments, output, or private paths.
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"CalledProcessError(exit={exc.returncode})"
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}(errno={exc.errno})"
+    if type(exc) is ValueError and str(exc) in {
+        "observer did not become inactive",
+        "collector changed",
+        "snapshot identity",
+        "snapshot version",
+        "fresh post-activation snapshot",
+        "previous section regression",
+        "required sections",
+        "unit policy drift",
+        "installed collector digest",
+        "rollback digest",
+        "rollback unit state",
+        "timer is not active/enabled",
+        "unexpected collector command",
+    }:
+        return f"ValueError({exc})"
+    return type(exc).__name__
 
 
 def parity(before, after, hostname, now, role="pve"):
@@ -228,7 +263,7 @@ def activate(args):
         need(sha(original) == args.prior_sha256, "installed collector drift")
         mode = stat.S_IMODE(COLLECTOR.lstat().st_mode)
         need(mode == 0o755, "installed collector mode")
-        old_exec = state(role)
+        old_exec, old_exec_raw = state(role, include_raw=True)
         if args.review_only:
             return {
                 **receipt,
@@ -244,7 +279,7 @@ def activate(args):
         need(stage.mount_id(backup) == stage.mount_id(root), "rollback mount")
         stage.write_file(backup, "collector.py", original)
         stage.write_file(backup, "snapshot.json", read(SNAPSHOT))
-        stage.write_file(backup, "execstart.txt", old_exec.encode())
+        stage.write_file(backup, "execstart.txt", old_exec_raw.encode())
         os.fsync(backup)
         os.fsync(root)
         print(
@@ -296,7 +331,7 @@ def activate(args):
             )
             os.fsync(backup)
             return result
-        except BaseException:
+        except BaseException as activation_exc:
             # A failed rollback is a critical HOLD, never a successful receipt.
             try:
                 if changed:
@@ -314,7 +349,9 @@ def activate(args):
                 need(state(role) == old_exec, "rollback unit state")
             except BaseException as exc:
                 raise RuntimeError(
-                    "CRITICAL rollback not verified; retained backup requires operator recovery"
+                    "CRITICAL rollback not verified; retained backup requires operator recovery; "
+                    f"activation={failure_label(activation_exc)}; "
+                    f"rollback={failure_label(exc)}"
                 ) from exc
             raise
 

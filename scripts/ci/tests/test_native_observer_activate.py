@@ -29,6 +29,59 @@ class ActivationTests(unittest.TestCase):
             }
         ).encode()
 
+    def test_execstart_policy_real_systemd_record(self):
+        prior = (
+            "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I "
+            "/usr/local/libexec/quietmesh-observe.py pve --lvm ; ignore_errors=no ; "
+            "start_time=[Mon 2026-12-28 04:37:19 EST] ; "
+            "stop_time=[Mon 2026-12-28 04:37:20 EST] ; pid=981000 ; code=exited ; status=0 }"
+        )
+        current = (
+            prior.replace("04:37:19", "04:39:51")
+            .replace("04:37:20", "04:39:52")
+            .replace("981000", "982617")
+        )
+        self.assertNotEqual(prior, current)
+        self.assertEqual(
+            module.execstart_policy(prior, "pve"),
+            module.execstart_policy(current, "pve"),
+        )
+        with patch.object(
+            module,
+            "system",
+            side_effect=["active", "enabled", prior, "active", "enabled", current],
+        ):
+            self.assertEqual(module.state(), module.state())
+        without_lvm = current.replace(" pve --lvm", " pve")
+        self.assertNotEqual(
+            module.execstart_policy(current, "pve"),
+            module.execstart_policy(without_lvm, "pve"),
+        )
+        for bad in (
+            current.replace("ignore_errors=no", "ignore_errors=yes"),
+            current.replace(" pve --lvm", " pve --lvm --extra"),
+            current.replace("path=/usr/bin/python3", "path=/bin/sh"),
+            current + " " + current,
+            current.replace(" pve --lvm", " pbs --lvm"),
+        ):
+            with self.assertRaises(ValueError):
+                module.execstart_policy(bad, "pve")
+        self.assertIn(
+            " pbs --lvm",
+            module.execstart_policy(current.replace(" pve --lvm", " pbs --lvm"), "pbs"),
+        )
+
+    def test_failure_label_omits_subprocess_payload(self):
+        import subprocess
+
+        exc = subprocess.CalledProcessError(1, ["secret"], stderr="secret")
+        self.assertEqual(module.failure_label(exc), "CalledProcessError(exit=1)")
+        self.assertEqual(
+            module.failure_label(ValueError("unit policy drift")),
+            "ValueError(unit policy drift)",
+        )
+        self.assertEqual(module.failure_label(ValueError("secret")), "ValueError")
+
     def test_parity(self):
         now = datetime.now(UTC)
         prior = self.sample(now - timedelta(seconds=60))

@@ -20,7 +20,10 @@ established this contract, HOLD. PBS checks the installed vault mount guard,
 read-only vault settings and empty task list before and after activation.
 A review-only execution does not change timers or code. Existing LVM/ACL
 policy is preserved; acceptance requires fresh snapshot parity and PBS
-inventory sections. No capture, release or datastore write is authorized.
+inventory sections. Unit continuity compares the exact interpreter, role,
+LVM flag and error policy, not systemd last execution timestamps or PID.
+The raw ExecStart record remains in rollback evidence; malformed or changed
+commands still HOLD. No capture, release or datastore write is authorized.
 
 Controller boot evidence role missing is an expected review disposition.
 Use the already reviewed controller-evidence-role helper with `--apply`
@@ -37,4 +40,3 @@ Other live roles (credentials, notification queue, current producer ledgers,
 runtime and repository checkout) are not migrated by these commands.
 Their actual dependencies must be inventoried and cut over with the
 respective service owner in a future maintenance window.
-
