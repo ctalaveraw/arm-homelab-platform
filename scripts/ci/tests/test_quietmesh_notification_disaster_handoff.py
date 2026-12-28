@@ -144,6 +144,37 @@ class DisasterHandoffTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pbs.verify(restored, result["receipt_sha256"], self.identity)
 
+    def test_recovery_identity_requires_distinct_filesystem_and_two_rehearsals(self):
+        package = self.root / "package"
+        package.mkdir(mode=0o700)
+        recovery = self.root / "recovery-key"
+        recovery.write_bytes(self.identity.read_bytes())
+        recovery.chmod(0o600)
+        with patch.object(pbs, "verify") as verify, self.assertRaises(ValueError):
+            pbs.verify_recovery_identity(package, "a" * 64, self.identity, recovery)
+        verify.assert_not_called()
+        # Simulate device separation; real crypto remains covered by native CI.
+        original = Path.stat
+
+        def separate_device(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
+            if path == recovery:
+                return Mock(st_dev=result.st_dev + 1)
+            return result
+
+        receipt = {"state": "pbs_package_rehearsed", "receipt_sha256": "a" * 64,
+                   "pbs_contacted": False, "production_restore_authorized": False}
+        with (patch.object(Path, "stat", separate_device),
+              patch.object(pbs, "verify", return_value=receipt) as verify):
+            report = pbs.verify_recovery_identity(package, "a" * 64, self.identity, recovery)
+            self.assertEqual(verify.call_count, 2)
+            self.assertTrue(report["separate_recovery_filesystem"])
+            self.assertFalse(report["physical_independence_verified"])
+            self.assertFalse(report["pbs_key_recovery_verified"])
+            verify.side_effect = [receipt, ValueError("wrong key")]
+            with self.assertRaises(ValueError):
+                pbs.verify_recovery_identity(package, "a" * 64, self.identity, recovery)
+
     def test_pbs_partial_package_never_gets_receipt(self):
         tar = self.root / "transfer.tar"
         packed = custody.pack(self.bundle, tar, self.manifest)

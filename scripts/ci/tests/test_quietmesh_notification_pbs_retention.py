@@ -82,6 +82,32 @@ class RetentionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.review()
 
+    def test_schedule_proposal_recomputes_gate_and_never_authorizes_timer(self):
+        schedule = {"schema": retention.SCHEDULE_POLICY, "interval_seconds": 86400, "rate_mib": 1,
+                    "minimum_free_bytes": 2 * 1024**3, "max_io_pressure_milli_percent": 1000}
+
+        def proposal():
+            values = []
+            for obj in (self.plan, self.receipt, self.observation, self.policy, schedule):
+                values.extend((obj, cycle.sha(obj)))
+            return retention.schedule_proposal(*values, self.now)
+
+        with patch.object(subprocess, "run", side_effect=AssertionError("network forbidden")):
+            result = proposal()
+            self.assertEqual(result["state"], "schedule_proposal_ready")
+            self.assertFalse(result["timer_installation_authorized"])
+            self.assertFalse(result["recurring_schedule_authorized"])
+            self.assertTrue(result["runtime_storage_admission_required"])
+            self.observation["snapshots"][0]["protected"] = False
+            self.assertEqual(proposal()["state"], "schedule_proposal_held")
+            schedule["rate_mib"] = 3
+            with self.assertRaises(ValueError):
+                proposal()
+            schedule["rate_mib"] = 1
+            schedule["interval_seconds"] = 2 * 86400
+            with self.assertRaises(ValueError):
+                proposal()
+
     def test_private_pinned_document(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "policy"
