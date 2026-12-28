@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from test_quietmesh_notification_receipts import stamp
-from test_quietmesh_notify import NOW, notify
+from test_quietmesh_notify import NOW, notify, raw as sample_raw
 
 import notification_checkpoint_review as review
 import notification_recovery_backup as backup
@@ -152,6 +152,36 @@ class CheckpointReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review.inspect(*self.bundle())
 
+    def test_fractional_sender_timestamp_survives_full_checkpoint_rehearsal(self):
+        state = self.add_route()
+        sample = self.root / "sample"
+        notify.write_json(sample, notify.projection(sample_raw(), NOW), 0o640)
+        current = NOW + 0.125
+        sent = []
+        self.assertTrue(notify.reconcile(state, sample, current, sent.append))
+        self.assertEqual(len(sent), 1)
+        original = state.read_bytes()
+        self.assertEqual(backup.validate_sampled_bytes(original)["last_sent_at"], current)
+        scratch = self.root / "fractional-scratch"
+        scratch.mkdir(mode=0o700)
+        with notify.sender_lock(state):
+            result = backup.capture_route(state, scratch, os.geteuid())
+        self.assertEqual((scratch / backup.SAMPLED_FILE).read_bytes(), original)
+        self.data.update({name: (scratch / name).read_bytes() for name in result["files"]})
+        self.metadata["route_authority"] = {key: value for key, value in result.items() if key != "files"}
+        self.assertTrue(review.inspect(*self.bundle(), rehearse=True)["restore_rehearsed_here"])
+        self.assertEqual(state.read_bytes(), original)
+
+    def test_sampled_timestamp_type_and_range(self):
+        for value in (0, NOW, NOW + 0.125):
+            with self.subTest(value=value):
+                raw_bytes = json.dumps({"last": {}, "pending": None, "last_sent_at": value}).encode()
+                self.assertEqual(backup.validate_sampled_bytes(raw_bytes)["last_sent_at"], value)
+        for value in (True, False, -1, -0.5, float("nan"), float("inf"), -float("inf"), "1", None, 2**54):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                backup.validate_sampled_bytes(json.dumps({"last": {}, "pending": None,
+                                                         "last_sent_at": value}).encode())
+
     def test_route_absent_preserves_v1_and_staging_holds(self):
         state = self.root / "state.json"
         scratch = self.root / "route-scratch"
@@ -174,8 +204,10 @@ class CheckpointReviewTests(unittest.TestCase):
         self.assertEqual(list(scratch.iterdir()), [])
         staging.unlink()
         state.write_text('{"last":null,"pending":{"value":{},"message":"old"}}')
-        with notify.sender_lock(state), self.assertRaises(ValueError):
+        with notify.sender_lock(state), self.assertRaises(backup.BackupHold) as held:
             backup.capture_route(state, scratch, os.geteuid())
+        self.assertEqual((held.exception.phase, held.exception.category), ("route_sampled_validate", "invariant"))
+        self.assertEqual(list(scratch.iterdir()), [])
 
     def test_wrong_manifest_and_tampered_pair_hold(self):
         path, sha = self.bundle()

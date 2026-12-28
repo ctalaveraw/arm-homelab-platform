@@ -124,18 +124,51 @@ def review(plan, plan_sha, receipt, receipt_sha, observation, observation_sha, p
             "recurring_schedule_authorized": False, "production_restore_authorized": False}
 
 
+SCHEDULE_POLICY = "quietmesh.notification.backup-schedule-policy.v1"
+
+
+def schedule_proposal(plan, plan_sha, receipt, receipt_sha, observation, observation_sha,
+                      policy, policy_sha, schedule, schedule_sha, now):
+    """Recompute the retention gate, then describe a non-executable GitOps candidate."""
+    result = review(plan, plan_sha, receipt, receipt_sha, observation, observation_sha,
+                    policy, policy_sha, now)
+    require(cycle.HEX.fullmatch(schedule_sha) and cycle.sha(schedule) == schedule_sha
+            and set(schedule) == {"schema", "interval_seconds", "rate_mib", "minimum_free_bytes",
+                                  "max_io_pressure_milli_percent"}
+            and schedule["schema"] == SCHEDULE_POLICY
+            and integer(schedule["interval_seconds"], 86400, 7 * 86400)
+            and schedule["interval_seconds"] <= policy["max_backup_age_seconds"]
+            and integer(schedule["rate_mib"], 1, plan["rate_mib"])
+            and integer(schedule["minimum_free_bytes"], 2 * 1024**3, 2**50)
+            and integer(schedule["max_io_pressure_milli_percent"], 1, 5000))
+    return {**result, "state": "schedule_proposal_held" if result["hold_reasons"]
+            else "schedule_proposal_ready", "schedule_policy_sha256": schedule_sha,
+            "proposed_schedule": {key: schedule[key] for key in schedule if key != "schema"},
+            "runtime_storage_admission_required": True, "independent_key_recovery_required": True,
+            "fresh_checkpoint_required_each_run": True, "automatic_retry_authorized": False,
+            "timer_installation_authorized": False, "recurring_schedule_authorized": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for label in ("plan", "receipt", "observation", "policy"):
         parser.add_argument(label, type=Path)
         parser.add_argument(label + "_sha256")
+    parser.add_argument("--schedule-policy", type=Path)
+    parser.add_argument("--schedule-policy-sha256")
     args = parser.parse_args()
     try:
         values = []
         for label in ("plan", "receipt", "observation", "policy"):
             digest = getattr(args, label + "_sha256")
             values.extend((read_pinned(getattr(args, label), digest), digest))
-        result = review(*values, int(time.time()))
+        require((args.schedule_policy is None) == (args.schedule_policy_sha256 is None))
+        now = int(time.time())
+        if args.schedule_policy is None:
+            result = review(*values, now)
+        else:
+            schedule = read_pinned(args.schedule_policy, args.schedule_policy_sha256)
+            result = schedule_proposal(*values, schedule, args.schedule_policy_sha256, now)
         print(json.dumps(result, sort_keys=True))
         if result["hold_reasons"]:
             sys.exit(1)

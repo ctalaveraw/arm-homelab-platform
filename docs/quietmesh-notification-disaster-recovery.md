@@ -412,3 +412,37 @@ verifier cannot establish server-side protection or snapshot identity. PBS
 retention, verify scheduling, namespace ACLs and recurring upload are separate
 storage-approved changes. Do not restore live state, delete the source, or
 make a recovery-point release decision based solely on this rehearsal.
+
+### Live-sender checkpoint compatibility and future scheduling
+
+The frozen sender persists `last_sent_at` as fractional Unix seconds.
+Checkpoint capture and offline review accept finite nonnegative numeric
+timestamps (integer or fractional, excluding booleans and out-of-range values).
+The original bytes and hash remain unchanged. Route directory, authority read
+and validation, sampled read and validation, and scratch writing have separate
+redacted HOLD phases. A route rejection does not change the production state.
+
+On the owner workstation, after a verified full package, optionally rehearse
+the **existing** recovery copy of the age identity, from a different mounted
+filesystem than both primary identity and package:
+
+    python3 -IB scripts/quietmesh/notification_pbs_custody.py verify-recovery \
+      "$PRIVATE_PACKAGE" "$PACKAGE_RECEIPT_SHA256" "$AGE_IDENTITY" "$RECOVERY_IDENTITY"
+
+Both identities must successfully rehearse the same pinned package independently.
+Separate filesystem IDs are not proof of separate physical media or offsite
+custody. This does not test the separate PBS encryption key. No keys are copied,
+generated, uploaded, printed or included in the package by this command.
+
+The offline retention reviewer also accepts an optional pinned
+`--schedule-policy PATH --schedule-policy-sha256 SHA256`. Its canonical JSON
+schema is `quietmesh.notification.backup-schedule-policy.v1`, with
+`interval_seconds`, `rate_mib`, `minimum_free_bytes` and
+`max_io_pressure_milli_percent` (1000 = 1%). It recomputes the exact
+cycle/readback/owner-protection gate; the proposed interval cannot exceed the
+approved backup age, the rate cannot exceed the previously reviewed cycle,
+and minimum free space is at least 2 GiB. This is a non-executable proposal,
+not a timer, credentials provisioner or runtime storage admission. A later
+GitOps rollout must use fresh checkpoints, an independently rehearsed age
+and PBS key recovery strategy, explicit storage admission per run, measured
+I/O pressure/free space, and no automatic retry after an uncertain write.

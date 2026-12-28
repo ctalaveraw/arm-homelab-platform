@@ -5,6 +5,7 @@ import grp
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import pwd
 import re
@@ -52,7 +53,8 @@ PHASES = frozenset({
     "destination_custody", "destination_lock", "destination_empty", "scratch",
     "approvals", "producer_journal_lock", "sender_capture", "sender_identity",
     "sender_lock", "sender_approvals", "sender_source_coherence", "pair_export",
-    "route_capture", "pair_rehearsal", "pair_copy", "approval_copy",
+    "route_capture", "route_directory", "route_authority_read", "route_authority_validate",
+    "route_sampled_read", "route_sampled_validate", "route_scratch_write", "pair_rehearsal", "pair_copy", "approval_copy",
     "stream_id_copy", "journal_validate", "journal_copy", "publication_copy",
     "route_copy", "semantic_review", "bundle_publish", "unclassified",
 })
@@ -197,22 +199,33 @@ def capture_route(state_path, scratch, uid):
     import notification_route_authority as authority
 
     root = state_path.parent
-    private_dir(root, uid)
-    for index, entry in enumerate(root.iterdir()):
-        require(index < authority.MAX_DIRECTORY_ENTRIES
-                and not entry.name.startswith(".provider-authority-"))
+    with phase("route_directory"):
+        private_dir(root, uid)
+        for index, entry in enumerate(root.iterdir()):
+            require(index < authority.MAX_DIRECTORY_ENTRIES
+                    and not entry.name.startswith(".provider-authority-"))
     path = root / authority.FILENAME
     if not path.exists() and not path.is_symlink():
         return None
-    raw = read_private(path, uid, 0o600, authority.MAX_BYTES)
-    value = validate_route_bytes(raw)
-    result = {"authority_sha256": value["authority_sha256"], "generations": len(value["records"]),
-              "sampled_state": "not_initialized", "files": {ROUTE_FILE: write_item(scratch, ROUTE_FILE, raw)}}
+    with phase("route_authority_read"):
+        authority_raw = read_private(path, uid, 0o600, authority.MAX_BYTES)
+    with phase("route_authority_validate"):
+        value = validate_route_bytes(authority_raw)
+    sampled_raw = None
     if state_path.exists() or state_path.is_symlink():
-        raw = read_private(state_path, uid, 0o600, MAX_SAMPLED_BYTES)
-        validate_sampled_bytes(raw)
-        result["files"][SAMPLED_FILE] = write_item(scratch, SAMPLED_FILE, raw)
-        result["sampled_state"] = "present"
+        with phase("route_sampled_read"):
+            sampled_raw = read_private(state_path, uid, 0o600, MAX_SAMPLED_BYTES)
+        with phase("route_sampled_validate"):
+            validate_sampled_bytes(sampled_raw)
+    # No scratch writes until both inputs have passed the original custody and
+    # semantic gates. Preserve the exact sender bytes, including fractions.
+    with phase("route_scratch_write"):
+        result = {"authority_sha256": value["authority_sha256"], "generations": len(value["records"]),
+                  "sampled_state": "not_initialized",
+                  "files": {ROUTE_FILE: write_item(scratch, ROUTE_FILE, authority_raw)}}
+        if sampled_raw is not None:
+            result["files"][SAMPLED_FILE] = write_item(scratch, SAMPLED_FILE, sampled_raw)
+            result["sampled_state"] = "present"
     return result
 
 
@@ -232,7 +245,10 @@ def validate_sampled_bytes(raw):
             and set(value) <= {"last", "pending", "last_sent_at", "exhausted"}
             and (value["last"] is None or isinstance(value["last"], dict))
             and (value["pending"] is None or isinstance(value["pending"], dict))
-            and ("last_sent_at" not in value or type(value["last_sent_at"]) is int)
+            and ("last_sent_at" not in value
+                 or (type(value["last_sent_at"]) in (int, float)
+                     and 0 <= value["last_sent_at"] <= 2**53
+                     and math.isfinite(value["last_sent_at"])))
             and ("exhausted" not in value or isinstance(value["exhausted"], dict)))
     if value["pending"] is not None:
         from notification_provider import validate_presentation
