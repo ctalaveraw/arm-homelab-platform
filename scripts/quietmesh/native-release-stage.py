@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Stage fixed native release artifacts under an admitted root-backed /srv role.
 
 No observer activation, credential changes, storage operations or path migration.
