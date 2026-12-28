@@ -1,4 +1,4 @@
-"""Owner-only PVE collector activation from a verified /srv stage; retain rollback."""
+"""Owner-only PVE/PBS collector activation from a verified /srv stage; retain rollback."""
 
 import argparse
 import fcntl
@@ -78,7 +78,7 @@ def system(*args):
     ).stdout.strip()
 
 
-def state():
+def state(role="pve"):
     need(
         system("is-active", TIMER) == "active"
         and system("is-enabled", TIMER) == "enabled",
@@ -87,7 +87,7 @@ def state():
     result = system("show", SERVICE, "--property=ExecStart", "--value")
     need(
         re.search(
-            r"argv\[\]=/usr/bin/python3 -I /usr/local/libexec/quietmesh-observe\.py pve(?: --lvm)?\s*;",
+            rf"argv\[\]=/usr/bin/python3 -I /usr/local/libexec/quietmesh-observe\.py {role}(?: --lvm)?\s*;",
             result,
         ),
         "unexpected collector command",
@@ -95,10 +95,10 @@ def state():
     return result
 
 
-def parity(before, after, hostname, now):
+def parity(before, after, hostname, now, role="pve"):
     old, new = json.loads(before), json.loads(after)
     need(
-        old["target"] == new["target"] == "pve"
+        old["target"] == new["target"] == role
         and old["hostname"] == new["hostname"] == hostname,
         "snapshot identity",
     )
@@ -117,7 +117,19 @@ def parity(before, after, hostname, now):
         "previous section regression",
     )
     need(
-        {"kernel_storage_events", "hba_links"} <= new["sections"].keys(),
+        all(
+            new["sections"].get(name, {}).get("ok") is True
+            for name in (
+                {"kernel_storage_events", "hba_links"}
+                if role == "pve"
+                else {
+                    "pbs_datastores",
+                    "pbs_snapshot_inventory",
+                    "pbs_api_inventory",
+                    "pbs_tasks",
+                }
+            )
+        ),
         "required sections",
     )
 
@@ -148,33 +160,60 @@ def activate(args):
         args.owner_maintenance_confirmed,
         "separate storage-owner maintenance clearance required",
     )
-    need(
-        args.transaction_inode == 1608456,
-        "transaction lock must retain independently pinned inode",
-    )
+    role = getattr(args, "role", "pve")
+    root_path = ROOT if role == "pve" else "/srv/recovery/pbs01/engineering"
     block = os.stat("/dev/disk/by-uuid/" + args.root_uuid)
     dev = block.st_rdev
     with ExitStack() as stack:
-        for path, inode in zip(
-            LOCKS, (args.transaction_inode, args.inventory_inode), strict=True
-        ):
-            stack.enter_context(locked(path, dev, inode))
+        if role == "pve":
+            need(
+                args.transaction_inode == 1608456 and args.inventory_inode,
+                "independently pinned PVE locks required",
+            )
+            need(not getattr(args, "pbs_lock", None), "PBS lock on PVE")
+            for path, inode in zip(
+                LOCKS, (args.transaction_inode, args.inventory_inode), strict=True
+            ):
+                stack.enter_context(locked(path, dev, inode))
+        else:
+            need(
+                not args.transaction_inode and not args.inventory_inode,
+                "PVE locks on PBS",
+            )
+            need(
+                args.pbs_lock
+                and args.pbs_lock_inode
+                and args.pbs_lock_device
+                and args.pbs_all_producers_cooperate,
+                "existing shared PBS maintenance lock and producer contract required",
+            )
+            need(
+                re.fullmatch(
+                    r"/srv/recovery/pbs01/control/[A-Za-z0-9_.-]+[.]lock", args.pbs_lock
+                ),
+                "PBS maintenance lock scope",
+            )
+            with stage.directory(str(Path(args.pbs_lock).parent)):
+                stack.enter_context(
+                    locked(args.pbs_lock, args.pbs_lock_device, args.pbs_lock_inode)
+                )
+            pbs_quiescence()
         # No creation or replacement of storage locks. The observer's old rollout
         # lock is also required; if missing, owner must reconcile before proceeding.
         upgrade = "/run/lock/quietmesh-observer-upgrade.lock"
         lock_info = os.lstat(upgrade)
         stack.enter_context(locked(upgrade, lock_info.st_dev, lock_info.st_ino))
         receipt = stage.verify(
-            ROOT,
+            root_path,
             args.manifest_sha256,
             args.root_uuid,
             args.expected_host,
-            "pve01",
+            role + "01",
             args.revision,
         )
-        root = stack.enter_context(stage.directory(ROOT))
-        stage.admit(root, ROOT, args.root_uuid)
-        with stage.directory(receipt_path(args.revision)) as src:
+        root = stack.enter_context(stage.directory(root_path))
+        stage.admit(root, root_path, args.root_uuid)
+        with stage.directory(receipt_path(args.revision, root_path)) as src:
             stage.verify_contents(src, args.manifest_sha256, args.revision)
             candidate = stage.read_file(src, "host_observe.py")
             manifest = stage.manifest(
@@ -189,7 +228,7 @@ def activate(args):
         need(sha(original) == args.prior_sha256, "installed collector drift")
         mode = stat.S_IMODE(COLLECTOR.lstat().st_mode)
         need(mode == 0o755, "installed collector mode")
-        old_exec = state()
+        old_exec = state(role)
         if args.review_only:
             return {
                 **receipt,
@@ -201,16 +240,22 @@ def activate(args):
         # Preserve exact original before stopping any timer; no /root writes.
         leaf = "observer-rollback-" + args.revision + "-" + os.urandom(8).hex()
         os.mkdir(leaf, 0o700, dir_fd=root)
-        backup = stack.enter_context(stage.directory(ROOT + "/" + leaf))
+        backup = stack.enter_context(stage.directory(root_path + "/" + leaf))
         need(stage.mount_id(backup) == stage.mount_id(root), "rollback mount")
         stage.write_file(backup, "collector.py", original)
         stage.write_file(backup, "snapshot.json", read(SNAPSHOT))
         stage.write_file(backup, "execstart.txt", old_exec.encode())
         os.fsync(backup)
         os.fsync(root)
-        print("Rollback retained at " + ROOT + "/" + leaf, file=sys.stderr, flush=True)
+        print(
+            "Rollback retained at " + root_path + "/" + leaf,
+            file=sys.stderr,
+            flush=True,
+        )
         changed = False
         try:
+            if role == "pbs":
+                pbs_quiescence()
             system("stop", TIMER)
             # Never stop an in-flight collector; wait for its natural exit.
             for _ in range(120):
@@ -223,25 +268,27 @@ def activate(args):
             else:
                 raise ValueError("observer did not become inactive")
             before = read(SNAPSHOT)
-            stage.admit(root, ROOT, args.root_uuid)
+            stage.admit(root, root_path, args.root_uuid)
             need(sha(read(COLLECTOR)) == args.prior_sha256, "collector changed")
             if original != candidate:
                 changed = True
                 replace(candidate, mode)
             system("start", SERVICE)
-            parity(before, read(SNAPSHOT), args.expected_host, datetime.now(UTC))
+            parity(before, read(SNAPSHOT), args.expected_host, datetime.now(UTC), role)
+            if role == "pbs":
+                pbs_quiescence()
             system("start", TIMER)
-            need(state() == old_exec, "unit policy drift")
+            need(state(role) == old_exec, "unit policy drift")
             need(sha(read(COLLECTOR)) == sha(candidate), "installed collector digest")
             result = {
                 **receipt,
                 "state": "collector_activated",
                 "activated": True,
-                "rollback": ROOT + "/" + leaf,
+                "rollback": root_path + "/" + leaf,
                 "installed_sha256": sha(candidate),
                 "release_authorized": False,
             }
-            stage.admit(root, ROOT, args.root_uuid)
+            stage.admit(root, root_path, args.root_uuid)
             stage.write_file(
                 backup,
                 "ACCEPTED.json",
@@ -261,9 +308,10 @@ def activate(args):
                         read(SNAPSHOT),
                         args.expected_host,
                         datetime.now(UTC),
+                        role,
                     )
                 system("start", TIMER)
-                need(state() == old_exec, "rollback unit state")
+                need(state(role) == old_exec, "rollback unit state")
             except BaseException as exc:
                 raise RuntimeError(
                     "CRITICAL rollback not verified; retained backup requires operator recovery"
@@ -271,8 +319,37 @@ def activate(args):
             raise
 
 
-def receipt_path(revision):
-    return ROOT + "/quietmesh-release-" + revision
+def receipt_path(revision, root=ROOT):
+    return root + "/quietmesh-release-" + revision
+
+
+def pbs_quiescence():
+    """Independent guard and bounded read-only PBS checks, never a lock substitute."""
+    guard = Path("/usr/local/sbin/pbs-vault01-mount-guard")
+    info = guard.lstat()
+    need(
+        stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+        "PBS mount guard custody",
+    )
+    subprocess.run([str(guard)], check=True, capture_output=True, timeout=15)
+
+    def query(*args):
+        raw = subprocess.check_output(
+            ["/usr/sbin/proxmox-backup-manager", *args, "--output-format", "json"],
+            timeout=15,
+        )
+        need(len(raw) <= 512 * 1024, "PBS query limit")
+        return json.loads(raw)
+
+    config = query("datastore", "show", "vault-01")
+    need(
+        config.get("name", "vault-01") == "vault-01"
+        and config.get("path") == "/srv/backup/pbs/consolidation/store"
+        and config.get("maintenance-mode") == "read-only",
+        "vault read-only custody",
+    )
+    tasks = query("task", "list", "--limit", "1000")
+    need(tasks == [], "PBS tasks present or unknown")
 
 
 def main():
@@ -282,8 +359,13 @@ def main():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--prior-sha256", required=True)
-    parser.add_argument("--transaction-inode", type=int, required=True)
-    parser.add_argument("--inventory-inode", type=int, required=True)
+    parser.add_argument("--role", choices=("pve", "pbs"), default="pve")
+    parser.add_argument("--transaction-inode", type=int)
+    parser.add_argument("--inventory-inode", type=int)
+    parser.add_argument("--pbs-lock")
+    parser.add_argument("--pbs-lock-inode", type=int)
+    parser.add_argument("--pbs-lock-device", type=int)
+    parser.add_argument("--pbs-all-producers-cooperate", action="store_true")
     parser.add_argument(
         "--owner-maintenance-confirmed", action="store_true", required=True
     )
