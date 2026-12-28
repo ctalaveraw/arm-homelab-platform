@@ -1,8 +1,8 @@
 """Offline evidence comparator fixtures; never invoke controller commands."""
 import copy
 import importlib.util
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "controller-boot-acceptance.py"

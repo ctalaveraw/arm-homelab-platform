@@ -1,14 +1,13 @@
-#!/usr/bin/env python3
 """Read-only controller boot evidence. No service actions or delivery attempts."""
 
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 HOST = "home-phy-srv-deb-gitops-controller-01"
 RELEASE_ROOT = "/srv/apps/quietmesh-mcp/releases/"
