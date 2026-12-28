@@ -22,3 +22,14 @@ storage-owner maintenance clearance and the proven cooperative lock/identity
 contracts on both hosts. No new shared lock, no timer restart, migration,
 or storage mutation is authorized by this review. The notification owner
 retains encrypted checkpoint/backup custody and activation responsibilities.
+
+### Completed recovery working-state custody
+
+`controller-recovery-work-copy.py` reviews one completed COMPARE02 run using
+its exact run ID and observed existing lock device/inode. Apply requires the
+reviewed manifest SHA, an admitted private SD-backed recovery-work role and
+the existing nonblocking exclusive lock. It copies only bounded named regular
+files and verifies their bytes. An incomplete destination is not a valid
+receipt: only the final COPIED.json marks a verified copy. No active path
+changes, cleanup, backup declaration, or migration authority result. Coordinate
+writer, rollout, and publisher cutover separately after storage clearance.
