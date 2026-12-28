@@ -3,7 +3,11 @@
 Offline review does not grant a storage maintenance window. Do not activate
 PVE/PBS while census, reconstruction, release, backup or other storage work
 is running. Use the existing placement-aware native-release-stage verifier.
-No host placement is created by this change.
+No host placement is created by activation. The separate PBS-only
+`native-release-stage.py --prepare-engineering` mode can provision the
+reviewed engineering role after maintenance clearance; it never creates
+the control directory or a producer lock. PBS staging uses an 8 GiB
+root free-space floor; PVE retains 40 GiB.
 
 The existing PVE activation command is unchanged. The PBS variant requires
 `--role pbs`, the PBS host identity and root filesystem UUID, exact sealed
@@ -33,3 +37,4 @@ Other live roles (credentials, notification queue, current producer ledgers,
 runtime and repository checkout) are not migrated by these commands.
 Their actual dependencies must be inventoried and cut over with the
 respective service owner in a future maintenance window.
+
