@@ -67,3 +67,28 @@ credential rotation, provider fallback, or /srv migration.
 Controller, EliteBook and OpenWrt native capabilities use the parent operator
 registry/router and persistent endpoint acceptance. Do not add direct SSH,
 root listeners, socket permissions or alternate device discovery here.
+
+## Combined device connector catalog admission
+
+Once the parent has reviewed and actually accepted persistent endpoint custody,
+it places the gateway-private registry (not the runner's registry) at
+/srv/storage/state/services/quietmesh-mcp/operator/registry.json. The existing
+owner-specific socket/registration requirements remain unchanged; no group
+relaxation or copy of private keys is performed here. The reviewed registry
+digest is explicit, not learned from a possibly changed file. Read-only review:
+
+    ansible-playbook -K ansible/playbooks/quietmesh-mcp-device-connector.yml -e quietmesh_mcp_device_registry_sha256=REVIEWED_DIGEST
+
+Only as part of the single coordinated release, after endpoint acceptance:
+
+    ansible-playbook -K ansible/playbooks/quietmesh-mcp-device-connector.yml -e quietmesh_mcp_device_registry_sha256=REVIEWED_DIGEST -e quietmesh_mcp_device_connector_activate=true
+
+The second independent marker opts into exactly three existing device-router
+tools: devices_list, device_inspect and device_observe. Combined expected
+catalog is 24 (18 original + 3 notification + 3 device), subject to unrelated
+approved parent changes. An absent/invalid marker leaves the respective group
+off. With a valid pin but unavailable private registry/socket, tools report
+HOLD, not target absence. No controller/EliteBook/OpenWrt target is declared
+accepted merely by the composition; each needs actual connector-call evidence.
+Existing owner-managed registry digest rotation and endpoint transport are
+parent responsibilities. Neither playbook restarts any service or adds a socket.
