@@ -39,6 +39,16 @@ mapping in root:quietmesh-notify mode 0640 control. The application token
 is still injected by systemd; exact raw bytes are hashed (one final LF is
 permitted but not sent). No secret value is returned.
 
+Controller systemd may present root-owned runtime credential directories as
+0550 and files as 0440, with access granted to the dedicated service group
+or an exact named-user POSIX ACL (the group mode bits then represent the ACL
+mask). The sender accepts this read-only layout only at its exact runtime
+credential path, checking the open inode's access ACL when present. The
+root provisioning reader still rejects group access. Do not chmod, chown,
+copy or replace managed credentials to work around a sender HOLD. If a
+synthetic event is already queued, fix the reader and resume the existing
+sender once; do not queue another test or republish the route authority.
+
 Create a private operator directory, using the actual current Gotify origin
 in a reviewed local JSON file (not a chat transcript). The request format:
 

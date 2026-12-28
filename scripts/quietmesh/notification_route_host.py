@@ -3,8 +3,10 @@
 No root file writes, credential discovery, provider fallback or network probe.
 The caller holds the existing sender lock throughout selection and dispatch.
 """
+import errno
 import os
 import stat
+import struct
 from pathlib import Path
 
 import notification_adapters as adapters
@@ -25,33 +27,65 @@ def present(path):
         return False
 
 
-def read_slot(directory, slot, *, uid=None):
-    """Read only a named service credential, not arbitrary file paths."""
+def _systemd_readonly(fd, info, uid, gid, permission):
+    """Accept root-owned read-only systemd credentials, not general group access.
+
+    On Linux systemd may use a dedicated group or a named-user POSIX ACL;
+    the latter appears as group bits in stat(2) even when group:: is empty.
+    Inspect the ACL on the same open inode rather than trusting mode alone.
+    """
+    if (uid == 0 or gid == 0 or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) != (permission << 6 | permission << 3)):
+        return False
+    try:
+        raw = os.getxattr(fd, "system.posix_acl_access")
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.ENOTSUP):
+            return info.st_gid == gid
+        raise
+    # Linux POSIX ACL xattr ABI v2: header, then <tag, perms, id> records.
+    if len(raw) != 44 or struct.unpack_from("<I", raw)[0] != 2:
+        return False
+    undefined = 0xFFFFFFFF
+    expected = [(1, permission, undefined), (2, permission, uid),
+                (4, 0, undefined), (16, permission, undefined),
+                (32, 0, undefined)]
+    # Only the sender's named UID may receive access; no additional users,
+    # named groups, group:: rights, other rights, or writable ACL entries.
+    return list(struct.iter_unpack("<HHI", raw[4:])) == expected
+
+
+def _read_slot(directory, slot, *, uid, service_gid=None):
+    """Read a named slot with the explicit root-private or runtime policy."""
     try:
         routing.identifier(slot)
-        uid = os.geteuid() if uid is None else uid
         directory = Path(directory)
         control.require(directory.is_absolute() and directory.resolve(strict=True) == directory)
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             parent = os.fstat(fd)
-            control.require(parent.st_uid in (0, uid) and not parent.st_mode & 0o077)
+            private = parent.st_uid in (0, uid) and not parent.st_mode & 0o077
+            control.require(private or (service_gid is not None
+                            and _systemd_readonly(fd, parent, uid, service_gid, 5)))
             token_fd = os.open(slot, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
             with os.fdopen(token_fd, "rb") as token:
                 before = os.fstat(token.fileno())
-                control.require(stat.S_ISREG(before.st_mode) and before.st_uid in (0, uid)
-                                and stat.S_IMODE(before.st_mode) in (0o400, 0o600)
-                                and before.st_nlink == 1 and 0 < before.st_size <= MAX_SLOT_BYTES)
+                control.require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                                and 0 < before.st_size <= MAX_SLOT_BYTES)
+                private = (before.st_uid in (0, uid)
+                           and stat.S_IMODE(before.st_mode) in (0o400, 0o600))
+                control.require(private or (service_gid is not None
+                                and _systemd_readonly(token.fileno(), before, uid, service_gid, 4)))
                 raw = token.read(MAX_SLOT_BYTES + 1)
                 after = os.fstat(token.fileno())
             observed = os.stat(slot, dir_fd=fd, follow_symlinks=False)
             def identity(info):
-                return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode, info.st_nlink,
                         info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             control.require(identity(before) == identity(after) == identity(observed)
                             and len(raw) == before.st_size)
             current = directory.lstat()
-            control.require((current.st_dev, current.st_ino) == (parent.st_dev, parent.st_ino))
+            control.require(identity(current) == identity(parent) == identity(os.fstat(fd)))
             return raw
         finally:
             os.close(fd)
@@ -59,10 +93,15 @@ def read_slot(directory, slot, *, uid=None):
         raise control.ControlHold("notification service credential unavailable") from None
 
 
+def read_slot(directory, slot, *, uid=None):
+    """Root provisioning retains its existing private-file checks."""
+    return _read_slot(directory, slot, uid=os.geteuid() if uid is None else uid)
+
+
 def systemd_slot(slot):
     directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
     control.require(directory == SERVICE_CREDENTIALS)
-    return read_slot(directory, slot)
+    return _read_slot(directory, slot, uid=os.geteuid(), service_gid=os.getegid())
 
 
 def legacy_allowed(session, path):

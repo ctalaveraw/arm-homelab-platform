@@ -1,10 +1,14 @@
 """Controller selection, admin grant and systemd-slot fixtures; no host or network."""
 # ruff: noqa: I001
+import errno
 import hashlib
 import os
+import stat
+import struct
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from test_quietmesh_notification_adapters import PRESENTATION, snapshot
@@ -124,6 +128,65 @@ class HostTests(unittest.TestCase):
         with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(slots)}), \
                 self.assertRaises(control.ControlHold):
             host.systemd_slot("token")
+
+    def test_systemd_readonly_root_group_and_exact_named_user_acl(self):
+        uid, gid = 1234, 2345
+        for permission, kind in ((5, stat.S_IFDIR), (4, stat.S_IFREG)):
+            with self.subTest(permission=permission):
+                mode = kind | permission << 6 | permission << 3
+                info = SimpleNamespace(st_uid=0, st_gid=gid, st_mode=mode)
+                with patch.object(host.os, "getxattr", side_effect=OSError(errno.ENODATA, "fixture")):
+                    self.assertTrue(host._systemd_readonly(7, info, uid, gid, permission))
+                    info.st_gid = 0
+                    self.assertFalse(host._systemd_readonly(7, info, uid, gid, permission))
+                undefined = 0xFFFFFFFF
+                entries = [(1, permission, undefined), (2, permission, uid),
+                           (4, 0, undefined), (16, permission, undefined), (32, 0, undefined)]
+
+                def acl(records):
+                    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *row) for row in records)
+
+                with patch.object(host.os, "getxattr", return_value=acl(entries)):
+                    self.assertTrue(host._systemd_readonly(7, info, uid, gid, permission))
+                    for unsafe in (mode | 0o002, mode | 0o020, mode | 0o200, mode | 0o004):
+                        info.st_mode = unsafe
+                        self.assertFalse(host._systemd_readonly(7, info, uid, gid, permission))
+                    info.st_mode = mode
+                    info.st_uid = uid
+                    self.assertFalse(host._systemd_readonly(7, info, uid, gid, permission))
+                    info.st_uid = 0
+                    self.assertFalse(host._systemd_readonly(7, info, 0, gid, permission))
+                invalid = [
+                    entries[:1] + [(2, permission, uid + 1)] + entries[2:],
+                    entries[:2] + [(4, permission, undefined)] + entries[3:],
+                    entries[:2] + [(2, permission, uid + 1)] + entries[2:],
+                    entries[:3] + [(8, permission, gid + 1)] + entries[3:],
+                    entries[:-1] + [(32, permission, undefined)],
+                ]
+                for records in invalid:
+                    with patch.object(host.os, "getxattr", return_value=acl(records)):
+                        self.assertFalse(host._systemd_readonly(7, info, uid, gid, permission))
+
+    def test_systemd_policy_only_for_exact_runtime_path(self):
+        slots = self.root / "slots"
+        slots.mkdir(mode=0o700)
+        token = slots / "token"
+        token.write_bytes(self.token)
+        token.chmod(0o440)
+        slots.chmod(0o550)
+        self.addCleanup(slots.chmod, 0o700)
+        with self.assertRaises(control.ControlHold):
+            host.read_slot(slots, "token", uid=os.geteuid())
+        # Metadata/ACL policy is independently tested above. Here verify both
+        # open inodes use it only through the exact systemd runtime path.
+        with (patch.object(host, "SERVICE_CREDENTIALS", slots),
+              patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(slots)}),
+              patch.object(host, "_systemd_readonly", return_value=True) as check):
+            self.assertEqual(host.systemd_slot("token"), self.token)
+            self.assertEqual([call.args[-1] for call in check.call_args_list], [5, 4])
+            with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(self.root)}):
+                with self.assertRaises(control.ControlHold):
+                    host.systemd_slot("token")
 
     def test_root_grant_and_pin_helpers_bind_existing_gotify(self):
         with self.session() as session:
