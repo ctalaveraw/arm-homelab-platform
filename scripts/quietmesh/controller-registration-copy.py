@@ -120,8 +120,16 @@ def main():
                 sort_keys=True,
             )
         )
+    except FileNotFoundError:
+        sys.exit(
+            "HOLD registration custody: runtime descriptor or custody role missing; source retained"
+        )
+    except PermissionError:
+        sys.exit("HOLD registration custody: access denied; source retained")
     except (OSError, ValueError, TypeError, KeyError):
-        sys.exit("HOLD registration custody; source retained")
+        sys.exit(
+            "HOLD registration custody: descriptor, private ownership or mount validation failed; source retained"
+        )
 
 
 if __name__ == "__main__":

@@ -26,3 +26,22 @@ Pass `--source`, `--sha256` and `--state-uuid`; review by default, then
 changes. Descriptor custody is not proof of peer authentication, remote
 connectivity, durable tunnel or independent backup. No cleanup or active
 migration is authorized.
+
+## Active recovery-state remapping admission
+
+Do not move the legacy working directory or its lock just because the
+completed receipt archive has been copied. The deployed writer, rollout
+wrapper, in-flight copied runner and terminal import paths may still
+reference /home/runner/.local/state/quietmesh-recovery. Run
+`controller-recovery-path-review.py --state-uuid UUID --deployed-revision SHA --candidate-revision SHA`
+as the controller operator. It reads metadata, the existing lock inode
+and /proc/locks, completion markers, unit states and pinned Git source
+references. It never opens the lock for writing or acquires it. These are
+bounded observations, not quiescence or terminal proof. The new
+`recovery-work` role is only an empty, separately admitted destination;
+do not populate it or change entrypoints during storage QA. Actual cutover
+requires an exact full working-state inventory, independent backup,
+quiescence and writer/rollout/publisher/old copied runner dependency
+closure. Preserve a single lock domain until all old writers are fenced;
+do not create a duplicate replacement lock. Retain original paths until
+verified post-cutover acceptance and separate cleanup approval.
