@@ -72,6 +72,8 @@ class ReceiptTests(unittest.TestCase):
                     "03482d24-f6c3-4049-9abe-fa17889990b9",
                     module.base.digest(raw),
                 )
+                self.assertEqual(module.copy(*args, review=True)["state"], "copy_ready")
+                self.assertFalse((dest / name).exists())
                 self.assertTrue(module.copy(*args)["source_retained"])
                 self.assertTrue(module.copy(*args)["source_retained"])
                 (dest / name).write_bytes(b"collision")

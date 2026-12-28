@@ -17,7 +17,7 @@ DEST = "/srv/storage/state/services/quietmesh-operator/recovery-receipts"
 NAME = re.compile(r"preflight-([0-9a-f]{64})-[0-9a-f]{16}[.]json")
 
 
-def copy(name, uuid, pin):
+def copy(name, uuid, pin, *, review=False):
     uid = os.geteuid()
     base.need(uid != 0 and os.uname().nodename == base.HOST, "controller operator only")
     match = NAME.fullmatch(name)
@@ -51,17 +51,19 @@ def copy(name, uuid, pin):
         try:
             prior = base.read(dest, name, uid)
         except FileNotFoundError:
-            base.write(dest, name, raw)
-            os.fsync(dest)
+            if not review:
+                base.write(dest, name, raw)
+                os.fsync(dest)
         else:
             base.need(prior == raw, "destination collision")
         base.need(
-            base.read(dest, name, uid) == raw and base.read(src, name, uid) == raw,
+            (review or base.read(dest, name, uid) == raw)
+            and base.read(src, name, uid) == raw,
             "copy verification",
         )
         base.admit(dest, uuid, DEST)
         return {
-            "state": "copy_verified",
+            "state": "copy_ready" if review else "copy_verified",
             "name": name,
             "sha256": pin,
             "source_retained": True,
