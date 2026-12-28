@@ -1,0 +1,66 @@
+---
+- name: Install independent notification MCP observation view
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Require exact controller and local inventory
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'r5c'
+          - ansible_connection == 'local'
+
+    - name: Verify physical notification state mount
+      ansible.builtin.command:
+        argv: [/usr/bin/findmnt, -kn, -M, /srv/storage/state, -t, ext4, -o, LABEL]
+      register: view_mount
+      changed_when: false
+      failed_when: view_mount.rc != 0 or view_mount.stdout != 'storage_sdcard'
+
+    - name: Install only independent view helper and contract
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/quietmesh/{{ item }}"
+        dest: "/usr/local/libexec/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - notification_mcp_view.py
+        - notification_view_contract.py
+
+    - name: Install view units without changing existing services
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - quietmesh-notify-view.service
+        - quietmesh-notify-view.timer
+
+    - name: Reload unit definitions without restarting gateway or sender
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Publish first view only on deliberate activation
+      ansible.builtin.systemd_service:
+        name: quietmesh-notify-view.service
+        state: started
+      when: quietmesh_notify_view_activate | default(false) | bool
+
+    - name: Enable independent view timer
+      ansible.builtin.systemd_service:
+        name: quietmesh-notify-view.timer
+        state: started
+        enabled: true
+      when: quietmesh_notify_view_activate | default(false) | bool
+
+    - name: Opt in next gateway start to notification catalog extension
+      ansible.builtin.copy:
+        content: "quietmesh.notification.mcp-view.v1\n"
+        dest: /etc/quietmesh-notify-mcp-view.enabled
+        owner: root
+        group: root
+        mode: '0644'
+      when: quietmesh_notify_view_activate | default(false) | bool
