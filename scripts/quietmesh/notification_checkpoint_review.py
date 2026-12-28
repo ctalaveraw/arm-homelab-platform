@@ -8,9 +8,13 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 from contextlib import closing
 from pathlib import Path
+
+# Explicit sibling imports also work with python -I on reviewed source.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import notification_operational_evidence as ops
 import notification_recovery_backup as backup

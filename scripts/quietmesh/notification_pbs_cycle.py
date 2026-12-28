@@ -11,8 +11,12 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+# Explicit sibling imports also work with python -I on reviewed source.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 SCHEMA = "quietmesh.notification.pbs-cycle.v1"
 CLIENT = "/usr/bin/proxmox-backup-client"

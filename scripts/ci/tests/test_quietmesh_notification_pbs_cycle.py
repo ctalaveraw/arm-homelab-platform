@@ -1,6 +1,8 @@
 """Offline plan and explicit-cycle arbitration tests; no PBS client or network."""
 # ruff: noqa: I001
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,6 +41,15 @@ class CycleTests(unittest.TestCase):
                   "backup_id": "controller-test", "keyfile": self.key,
                   "rate_mib": 2, "runs": self.runs, "stamp": self.stamp}
         return cycle.build(**{**values, **kwargs})
+
+    def test_isolated_cli_imports(self):
+        root = Path(cycle.__file__).parent
+        for name in ("notification_custody", "notification_credential_custody",
+                     "notification_checkpoint_review", "notification_pbs_custody", "notification_pbs_cycle"):
+            with self.subTest(name=name):
+                result = subprocess.run([sys.executable, "-IB", str(root / (name + ".py")), "--help"],
+                                        capture_output=True, check=False, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
 
     def test_plan_exact_snapshot_and_encryption_no_network(self):
         plan = self.plan()
