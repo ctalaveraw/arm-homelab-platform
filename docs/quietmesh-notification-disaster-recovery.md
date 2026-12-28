@@ -264,3 +264,141 @@ offline verification. No PBS datastore, credentials, retention/prune
 policy or recurring job is created by this change. Integrity and logical
 rehearsal do not establish encryption, independent physical custody,
 producer freshness, phone receipt or permission to restore production.
+
+## Full checkpoint without a controller-mounted independent target
+
+The separately admitted `stage-transfer` command uses the same existing
+approval, producer-journal and sender locks as the mounted backup path. It
+captures the same verified full checkpoint, but **does not count as an
+independent backup**. It creates one root-private transfer candidate in
+`/srv/storage/state/services/quietmesh-notify/checkpoint-transfer`, on the
+existing, explicitly identified state filesystem. It requires the controller,
+the exact ext4 state UUID, a canonical root-owned service directory and 2 GiB
+free. The destination must be empty; failure or a previously retained
+candidate is a hold. No automatic deletion, migration, timer, source cursor
+advance, provider request or production restore. The independent mounted
+backup admission remains unchanged.
+
+After reviewed merge, separately approved controller helper-only install:
+
+    ansible-playbook -K ansible/playbooks/quietmesh-notify-backup.yml
+
+Do not pass target or activation variables. The helper install does not
+reload or restart the normal notification services. Verify installed bytes
+against the reviewed checkout. When no producer transition or conflicting
+lock holder is present, the operator can explicitly stage:
+
+    sudo /usr/bin/python3 -IB /usr/local/libexec/notification_recovery_backup.py \
+      stage-transfer "$REVIEWED_STATE_UUID"
+
+Retain the returned checkpoint name and manifest digest. Define
+`TRANSFER=/srv/storage/state/services/quietmesh-notify/checkpoint-transfer`,
+`CHECKPOINT=$TRANSFER/checkpoint-$MANIFEST_SHA256`. Package, using the
+reported manifest SHA256 (not a guessed path):
+
+    sudo /usr/bin/python3 -IB /usr/local/libexec/notification_custody.py \
+      pack-full "$CHECKPOINT" "$TRANSFER/checkpoint.tar" "$MANIFEST_SHA256"
+
+This is a private same-device staging copy. The operator must independently
+transfer it to an approved workstation over the existing private SSH path,
+retain the digest separately, and verify it there. Do not make the directory
+world-readable, copy production DBs or use a shared staging directory.
+Once independently accepted, the owner can separately review exact staging
+artifact cleanup; the helper never prunes. A failed capture must be inspected
+before retry, not bypassed by creating another destination.
+
+## Separate encrypted managed credential custody
+
+The full checkpoint deliberately excludes the root control pin and credential
+slots. For managed Gotify, the optional credential capsule covers the exact
+root control mapping (with no live grant) and all its approved named
+notification slots. The capture checks the currently pinned managed authority
+against the staged full checkpoint, using the existing root approval lock
+and the sender's read-only route inventory. It validates each credential
+revision locally without contacting Gotify or printing raw values. Other
+platform credentials, tunnel tokens and PBS authentication are out of scope.
+
+Use a separately installed and reviewed native `age` binary on controller
+and workstation. On the workstation, the owner generates and protects a native
+age identity, stores its recovery copy independently, and transfers **only
+the public recipient** to the controller. Never place the private identity
+on the controller, inside the PBS input or in Git. Treat recipient validation
+and key custody as owner responsibilities. Do not use plugin/SSH recipients.
+On the controller, after full checkpoint staging:
+
+    sudo /usr/bin/python3 -IB /usr/local/libexec/notification_credential_custody.py \
+      seal "$CHECKPOINT" "$MANIFEST_SHA256" "$OWNER_AGE_RECIPIENT" \
+      "$TRANSFER/credentials.age" "$REVIEWED_STATE_UUID"
+
+The only published credential artifact is age ciphertext, mode 0600, with a
+separately retained SHA256. Plaintext exists in process memory and the local
+age pipe only; this is not a memory-forensics or secure-erasure guarantee.
+The code does not install credentials, repin routes, reset cursors or send.
+A missing age binary, mismatched pin, outstanding grant, unsupported slot,
+unreadable credential, or busy lock must hold. Never supply credentials in
+CLI arguments, Git, chat, or transfer logs.
+
+Independent decryption rehearsal on a trusted workstation is required:
+the encrypted capsule must bind the full checkpoint manifest, reproduce the
+route control pin, validate every revision and the active route, and emit
+only redacted counts/identity digests. The PBS handoff below performs this
+rehearsal without extracting plaintext credential files. A pass proves the
+captured bytes can be decrypted and match the historical managed control,
+not that the provider still accepts them, nor that the private key is
+independently protected.
+
+## PBS handoff and disposable restore gate (prepared, not activated)
+
+On the workstation, with the private transferred tar and capsule, retained
+digests and an owner-controlled native age identity:
+
+    python3 -IB scripts/quietmesh/notification_pbs_custody.py prepare \
+      "$RECEIVED_TAR" "$TAR_SHA256" "$MANIFEST_SHA256" \
+      "$RECEIVED_CAPSULE" "$CAPSULE_SHA256" "$AGE_IDENTITY" "$NEW_PRIVATE_PACKAGE"
+
+The last directory must not exist and its parent must be owner-private.
+The package consists **only** of checkpoint.tar, credentials.age and
+receipt.json. The receipt is published after full semantic review, disposable
+pair restore and credential decryption rehearsal. Retain its SHA256 separately.
+No age private key or PBS credentials are included. An incomplete directory is
+not a valid package: preserve or remove it only after owner review.
+The tool is a local/offline PBS input adapter, not authorization to write PBS.
+
+**HOLD while the storage owner has PBS read-only or active qualification.**
+The storage owner must approve the exact writable datastore, dedicated
+namespace/backup ID, authentication method and constrained rate. Do not
+change the recovery vault's read-only posture, reuse an existing recovery
+group, or use PVE/PBS production restore paths. Use client-side PBS encryption
+for the sensitive checkpoint itself; keep the PBS encryption key and its
+recovery copy outside the package and outside the controller failure domain.
+No default repository, namespace, key or retention policy is invented.
+
+Once separately authorized, the stock PBS client supports the following
+review pattern (variables must be filled by the storage owner; not a current
+deployment command):
+
+    proxmox-backup-client backup "notification.pxar:$NEW_PRIVATE_PACKAGE" \
+      --repository "$APPROVED_REPOSITORY" --ns "$APPROVED_NAMESPACE" \
+      --backup-type host --backup-id "$APPROVED_BACKUP_ID" \
+      --keyfile "$PBS_ENCRYPTION_KEY" --crypt-mode encrypt --rate "$APPROVED_RATE"
+
+Record the exact resulting snapshot, then restore only notification.pxar
+into an unused private workstation directory:
+
+    proxmox-backup-client restore "$APPROVED_SNAPSHOT" notification.pxar "$PRIVATE_RESTORE" \
+      --repository "$APPROVED_REPOSITORY" --ns "$APPROVED_NAMESPACE" \
+      --keyfile "$PBS_ENCRYPTION_KEY" --crypt-mode encrypt --rate "$APPROVED_RATE"
+
+Confirm restored ownership and privacy, then:
+
+    python3 -IB scripts/quietmesh/notification_pbs_custody.py verify \
+      "$PRIVATE_RESTORE" "$PACKAGE_RECEIPT_SHA256" "$AGE_IDENTITY"
+
+Client syntax reference:
+https://pbs.proxmox.com/docs/proxmox-backup-client/man1.html
+Check the installed client version before the separately approved PBS step.
+Record the snapshot receipt and verification result after readback; the local
+verifier cannot establish server-side protection or snapshot identity. PBS
+retention, verify scheduling, namespace ACLs and recurring upload are separate
+storage-approved changes. Do not restore live state, delete the source, or
+make a recovery-point release decision based solely on this rehearsal.

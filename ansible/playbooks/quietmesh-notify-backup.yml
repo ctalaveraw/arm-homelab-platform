@@ -33,6 +33,8 @@
         - notification_recovery_backup.py
         - notification_operational_evidence.py
         - notification_checkpoint_review.py
+        - notification_custody.py
+        - notification_credential_custody.py
         - notification_route_authority.py
         - notification_routing.py
         - notification_adapters.py

@@ -48,7 +48,14 @@ class WiringTests(unittest.TestCase):
             self.assertIn(reference, acceptance)
         for helper in helpers:
             self.assertTrue((SCRIPTS / helper).is_file(), helper)
-        self.assertEqual(len(helpers), 7)
+        self.assertEqual(set(helpers), {
+            "notification_storage_layout.py", "notification_recovery_backup.py",
+            "notification_operational_evidence.py", "notification_checkpoint_review.py",
+            "notification_route_authority.py", "notification_routing.py", "notification_adapters.py",
+            "notification_custody.py", "notification_credential_custody.py",
+        })
+        self.assertEqual(len(helpers), len(set(helpers)))
+        self.assertNotIn("notification_pbs_custody.py", helpers)
 
     def test_installed_module_import_closure_and_isolated_entrypoint(self):
         _, _, pairs, helpers = installation()
