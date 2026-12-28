@@ -86,13 +86,13 @@ def mount_id(fd):
     return rows[0]
 
 
-def admit(fd, uuid):
+def admit(fd, uuid, destination=DEST):
     raw = subprocess.check_output(
         [
             "/usr/bin/findmnt",
             "-rn",
             "-T",
-            DEST,
+            destination,
             "-t",
             "ext4",
             "-o",

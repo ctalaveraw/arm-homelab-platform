@@ -73,7 +73,9 @@ def custody(fd, uid, private=False):
         )
 
 
-def prepare(uuid, apply):
+def prepare(uuid, apply, role="boot-evidence"):
+    need(role in ("boot-evidence", "recovery-receipts"), "operator role")
+    parts = (PARTS[0], role)
     need(
         os.geteuid() == 0 and os.uname().nodename == HOST,
         "controller root operator only",
@@ -100,7 +102,7 @@ def prepare(uuid, apply):
         admit(uuid, fd)
         parent = fd
         created = []
-        for part in PARTS:
+        for part in parts:
             try:
                 child = open_dir(stack, fd, part)
             except FileNotFoundError:
@@ -132,7 +134,7 @@ def prepare(uuid, apply):
         admit(uuid, parent)
         return {
             "state": "role_ready",
-            "path": PARENT + "/" + "/".join(PARTS),
+            "path": PARENT + "/" + "/".join(parts),
             "created": created,
             "source_retained": True,
             "migration_authorized": False,
@@ -145,9 +147,16 @@ def main():
     parser.add_argument(
         "--apply", action="store_true", help="create only missing role directories"
     )
+    parser.add_argument(
+        "--role",
+        choices=("boot-evidence", "recovery-receipts"),
+        default="boot-evidence",
+    )
     args = parser.parse_args()
     try:
-        print(json.dumps(prepare(args.state_uuid, args.apply), sort_keys=True))
+        print(
+            json.dumps(prepare(args.state_uuid, args.apply, args.role), sort_keys=True)
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
         sys.exit("HOLD controller evidence role; no existing directory modified")
 
