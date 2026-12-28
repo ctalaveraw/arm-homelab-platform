@@ -75,7 +75,8 @@ def custody(fd, uid, private=False):
 
 def prepare(uuid, apply, role="boot-evidence"):
     need(
-        role in ("boot-evidence", "recovery-receipts", "remote-endpoints"),
+        role
+        in ("boot-evidence", "recovery-receipts", "remote-endpoints", "recovery-work"),
         "operator role",
     )
     parts = (PARTS[0], role)
@@ -152,7 +153,12 @@ def main():
     )
     parser.add_argument(
         "--role",
-        choices=("boot-evidence", "recovery-receipts", "remote-endpoints"),
+        choices=(
+            "boot-evidence",
+            "recovery-receipts",
+            "remote-endpoints",
+            "recovery-work",
+        ),
         default="boot-evidence",
     )
     args = parser.parse_args()
