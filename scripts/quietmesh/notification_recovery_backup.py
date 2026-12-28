@@ -8,6 +8,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -33,6 +34,9 @@ LIB = Path("/usr/local/lib/quietmesh-terminal")
 PROGRAM = Path("/usr/local/libexec/quietmesh-recovery-notify.py")
 MAX_FILE = 64 * 1024 * 1024
 MAX_BUNDLES = 32
+TRANSFER = BASE.parent / "checkpoint-transfer"
+STATE_MOUNT = Path("/srv/storage/state")
+TRANSFER_RESERVE = 2 * 1024**3
 BACKUP_V1 = "quietmesh.notification.independent-backup.v1"
 BACKUP_V2 = "quietmesh.notification.independent-backup.v2"
 ROUTE_FILE = "route/authority.json"
@@ -263,6 +267,51 @@ def verify_bundle(root, expected, uid=0):
     return manifest
 
 
+def transfer_target(expected_uuid, create=False):
+    """Explicit same-state staging role; NEVER an independent backup target."""
+    require(os.geteuid() == 0 and os.uname().nodename.split(".")[0] == storage_layout.CONTROLLER
+            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", expected_uuid))
+    notify_module().require_state_mount()
+    require(command(["/usr/bin/findmnt", "-kn", "-M", str(STATE_MOUNT),
+                     "-t", "ext4", "-o", "UUID"]) == expected_uuid)
+    parent = TRANSFER.parent
+    require(parent.resolve(strict=True) == parent and BASE.resolve(strict=True) == BASE
+            and stat.S_ISDIR(parent.stat().st_mode) and parent.stat().st_uid == 0
+            and not parent.stat().st_mode & 0o022 and parent.stat().st_dev == STATE_MOUNT.stat().st_dev
+            and BASE.stat().st_dev == parent.stat().st_dev)
+    require(shutil.disk_usage(parent).free >= TRANSFER_RESERVE)
+    if create:
+        TRANSFER.mkdir(mode=0o700, exist_ok=True)
+    private_dir(TRANSFER, 0)
+    require(TRANSFER.stat().st_dev == parent.stat().st_dev)
+    return TRANSFER
+
+
+def stage_transfer(expected_uuid):
+    """One local full checkpoint for owner transfer; no independent claim or timer."""
+    destination = transfer_target(expected_uuid, create=True)
+    with destination_lock(destination.parent / ".quietmesh-notify-transfer.lock"):
+        require(transfer_target(expected_uuid) == destination and not any(destination.iterdir()))
+        result = backup_locked(destination, pwd.getpwnam("quietmesh-notify"), pwd.getpwnam("runner"),
+                               grp.getgrnam("quietmesh-notify").gr_gid,
+                               lambda: transfer_target(expected_uuid))
+        return {**result, "state": "local_transfer_staged", "independent_backup": False,
+                "delivery_attempted": False}
+
+
+@contextmanager
+def destination_lock(lock):
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def backup(mount, expected_uuid):
     module = notify_module()
     module.require_state_mount()
@@ -273,18 +322,12 @@ def backup(mount, expected_uuid):
     destination = target_root(mount, expected_uuid)
     # One root-owned coordination lock per destination, outside the bundle namespace.
     lock = destination.parent / ".quietmesh-notify-backup.lock"
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
-                and stat.S_IMODE(info.st_mode) == 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return backup_locked(destination, sender, runner, reader_gid, mount, expected_uuid)
-    finally:
-        os.close(fd)
+    with destination_lock(lock):
+        return backup_locked(destination, sender, runner, reader_gid,
+                             lambda: target_root(mount, expected_uuid, create=False))
 
 
-def backup_locked(destination, sender, runner, reader_gid, mount, expected_uuid):
+def backup_locked(destination, sender, runner, reader_gid, validate_destination):
     entries = list(destination.iterdir())
     require(len(entries) < MAX_BUNDLES and all(re.fullmatch(r"checkpoint-[a-f0-9]{64}", p.name)
                                                and p.is_dir() and not p.is_symlink() for p in entries))
@@ -353,9 +396,9 @@ def backup_locked(destination, sender, runner, reader_gid, mount, expected_uuid)
                 import notification_checkpoint_review as review
 
                 review.inspect(bundle, digest)
-                require(target_root(mount, expected_uuid, create=False) == destination)
+                require(validate_destination() == destination)
 
-            require(target_root(mount, expected_uuid, create=False) == destination)
+            require(validate_destination() == destination)
             return finalize(stage, destination, files, metadata, prepublish=prepublish)
 
 
@@ -396,6 +439,8 @@ def main():
     p = sub.add_parser("backup")
     p.add_argument("mount", type=Path)
     p.add_argument("uuid")
+    p = sub.add_parser("stage-transfer")
+    p.add_argument("uuid")
     p = sub.add_parser("capture")
     p.add_argument("scratch", type=Path)
     p = sub.add_parser("audit-receipt")
@@ -404,6 +449,8 @@ def main():
     try:
         if args.mode == "backup":
             report = backup(args.mount, args.uuid)
+        elif args.mode == "stage-transfer":
+            report = stage_transfer(args.uuid)
         elif args.mode == "capture":
             report = capture_pair(args.scratch)
         else:
