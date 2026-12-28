@@ -137,3 +137,10 @@ delivery to undo a code change. Any ambiguous provider acceptance is
 reconciled under the same sender lock before retry. New provider route
 authority remains dormant and requires a different approved window,
 not a step in this release.
+
+## Managed route follow-up
+
+The optional [managed route activation](quietmesh-notification-managed-route.md)
+is a separate gate after baseline acceptance. It adopts the same Gotify
+destination first using exact root grant and independent pin promotion; do
+not change the destination or credential in the initial maintenance phase.

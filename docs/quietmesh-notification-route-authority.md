@@ -1,15 +1,16 @@
 # Notification route authority and deployment naming compatibility
 
-The route authority is a controller integration library, not an installed
-service or callable production command. The existing Gotify sender uses
-the same service, installed entry point, credential paths, state and lock
-as before. No Ansible, timer, canary or provider cutover is enabled here.
+The route authority is installed by the notification playbook. The same
+existing sender service selects the original Gotify route only when both
+root control and persisted authority are absent; a managed route requires
+independent pin agreement. Installation alone creates neither control nor
+authority and does not switch providers or enable timers.
 
 ## Persisted generation contract
 
-A future host integration can create an authority session with the exact
+The host creates an authority session with the exact
 existing sender lock (state.json.lock) and an already private sender
-directory. The dormant implementation uses a fixed sibling file
+directory. The implementation uses a fixed sibling file
 provider-authority.json. It is not created by installation or normal
 delivery. No separate lock, new state mount or implicit directory creation.
 
@@ -41,20 +42,18 @@ embed credentials in URLs, references or paths.
 
 A host can bind a route to an authority head inside the existing lock.
 The guard expires when the session ends and holds on a generation/head
-change. The dormant routed_delivery_cycle uses the same terminal-first
+change. The routed_delivery_cycle fixture uses the same terminal-first
 arbitration as the legacy sender, passes the same bounded provider to
 explicit, sampled and host-supplied trusted progress dispatch, and refuses
 legacy sampled payloads before any admission or delivery. Production
 progress still requires the existing independent producer/fence checks;
 the injected callback is a host integration boundary, not their replacement.
 
-Before any live selector installation, stage and review an authoritative
-credential/approval resolver, coherent backup/export and restore validation
-including route authority, an independent head pin, quiescent cutover and
-rollback operations, and bounded synthetic phone acceptance. Existing backup
-formats do not yet include the new authority. Neither the current service nor
-its installed module set invokes the dormant path. The independent
-maintenance clearance and storage placement policy remain mandatory.
+Before live managed route selection, the independent maintenance clearance,
+backup v2 with authority-aware validation, separate root pin, quiescent
+cutover and bounded synthetic phone acceptance remain mandatory. The legacy
+route is still the first baseline deployment; see the dedicated managed
+route runbook below.
 
 ## Naming and reference compatibility
 
@@ -80,8 +79,8 @@ timer edges, activation settings and the parent compatibility alias.
 It copies the exact baseline installed program set into disposable scratch
 and runs the existing isolated provider self-test under its installed
 name and Python -IB. No systemd access or real delivery is performed.
-The dormant route library is intentionally excluded from the baseline
-install, so the isolated test also catches an accidental import dependency.
+The installed route library is now included in the exact import/reference
+closure. The source bundle utility is still excluded from the sender.
 
 Run on a reviewed workstation checkout:
 
@@ -107,14 +106,14 @@ mode. The host binds an exact independently reviewed authority head, bounded
 credential reference/revision/slot mapping and secret-byte digest. The
 optional grant binds the exact initialize/switch/rollback request and expires
 within five minutes. A grant is not a signature, and the host OS/root trust
-boundary remains required. No file writer, credential discovery or secret
-loading entry point is supplied; the real trusted slot reader must be
-provided by a later reviewed host integration. A credential revision mismatch,
+boundary remains required. The controlled root provision helper publishes only explicit grants and
+pins, and the service reads exact named systemd credential slots. No secret
+discovery, secret value output or automatic pin promotion is supplied. A credential revision mismatch,
 control change, expired grant or stale head holds without fallback. The
 credential digest and slot configuration are private, not evidence to publish
 or Git configuration.
 
-The dormant routed sender accepts the optional control guard and rechecks it
+The managed routed sender uses the independent control guard and rechecks it
 before provider construction and again before dispatch. Initialize/transition
 does not silently update the independent root pin: review the published head
 and separately promote the root control record. Until both agree, the routed
@@ -129,4 +128,5 @@ holds. The v2 checkpoint binds and rehearses these extra bytes in disposable
 scratch. The independent root pin, grants, credential digests/bytes and live
 producer freshness are not backed up or restored by this feature. Retain
 control and actual credentials through their separate private custody.
-No production route selection is enabled.
+Production managed selection is opt-in via explicit publication, never merely by installation.
+See [managed route activation](runbooks/quietmesh-notification-managed-route.md).

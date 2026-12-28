@@ -139,6 +139,19 @@ class AuthoritySession:
                 "route": routing.route_identity(value["current"]), "generations": len(value["records"]),
                 "publication_review_required": staged, "delivery_attempted": False}
 
+    def last_record_receipt(self):
+        require(self._staging_clear())
+        value = self._read()
+        record = value["records"][-1] if value else {}
+        return {"last_approval_sha256": record.get("approval_sha256"),
+                "last_plan_sha256": record.get("plan_sha256")}
+
+    def current_config(self):
+        """Private caller-only config for review, not a diagnostic or log."""
+        require(self._staging_clear())
+        value = self._read()
+        return value["current"] if value is not None else None
+
     def _publish(self, value, expected):
         """Atomic file commit. Shared sender lock is required, not an OS-wide CAS."""
         self._active()
