@@ -130,12 +130,14 @@ def admit(fd, path, uuid):
     with open("/proc/self/mountinfo", encoding="utf-8") as fh:
         raw = fh.read(1048577)
     need(len(raw) <= 1048576, "mountinfo limit")
+    found_root = False
     for line in raw.splitlines():
         left, _, right = line.partition(" - ")
         fields = left.split()
         target = fields[4]
         need(not target.startswith(path + "/"), "nested mount")
         if fields[0] == mid:
+            found_root = True
             need(
                 target == "/"
                 and fields[3] == "/"
@@ -143,6 +145,7 @@ def admit(fd, path, uuid):
                 and right.split()[0] in ("ext4", "xfs"),
                 "root mount",
             )
+    need(found_root, "root mount absent")
     vfs = os.fstatvfs(fd)
     need(
         vfs.f_bavail * vfs.f_frsize >= 40 * 1024**3 and vfs.f_favail >= 1024,
@@ -202,9 +205,57 @@ def stage(source, destination, pin, uuid, expected, role):
         }
 
 
+def verify_contents(fd, pin, revision):
+    raw = read_file(fd, "manifest.json")
+    doc = manifest(raw, pin)
+    need(doc["revision"] == revision, "revision mismatch")
+    # Full rollout review requires all artifacts, unlike partial staging.
+    need(set(doc["files"]) == FILES, "incomplete full rollout artifacts")
+    need(set(os.listdir(fd)) == FILES | {"manifest.json", "STAGED"}, "stage entries")
+    need(read_file(fd, "STAGED") == (pin + "\n").encode(), "stage marker")
+    for name, digest in doc["files"].items():
+        need(
+            hashlib.sha256(read_file(fd, name)).hexdigest() == digest,
+            "artifact mismatch",
+        )
+    return len(doc["files"])
+
+
+def verify(destination, pin, uuid, expected, role, revision):
+    need(os.geteuid() == 0 and os.uname().nodename == expected, "host custody")
+    need(
+        role in ("pve01", "pbs01")
+        and destination == f"/srv/recovery/{role}/engineering",
+        "approved engineering role required",
+    )
+    need(SHA.fullmatch(revision), "revision")
+    leaf = "quietmesh-release-" + revision
+    with directory(destination) as dest, directory(destination + "/" + leaf) as sub:
+        admit(dest, destination, uuid)
+        need(mount_id(sub) == mount_id(dest), "stage mount drift")
+        count = verify_contents(sub, pin, revision)
+        admit(dest, destination, uuid)
+        need(mount_id(sub) == mount_id(dest), "stage mount drift")
+    return {
+        "schema": "quietmesh.native-stage-review.v1",
+        "host": expected,
+        "role": role,
+        "root_uuid": uuid,
+        "revision": revision,
+        "manifest_sha256": pin,
+        "artifacts": count,
+        "state": "verified_staged",
+        "activated": False,
+        "execution_authorized": False,
+        "release_authorized": False,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--source")
+    mode.add_argument("--verify-revision")
     parser.add_argument("--destination", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--root-uuid", required=True)
@@ -212,19 +263,19 @@ def main():
     parser.add_argument("--role", required=True, choices=("pve01", "pbs01"))
     args = parser.parse_args()
     try:
-        print(
-            json.dumps(
-                stage(
-                    args.source,
-                    args.destination,
-                    args.manifest_sha256,
-                    args.root_uuid,
-                    args.expected_host,
-                    args.role,
-                ),
-                sort_keys=True,
-            )
+        common = (
+            args.destination,
+            args.manifest_sha256,
+            args.root_uuid,
+            args.expected_host,
+            args.role,
         )
+        result = (
+            verify(*common, args.verify_revision)
+            if args.verify_revision is not None
+            else stage(args.source, *common)
+        )
+        print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, TypeError, IndexError):
         sys.exit(
             "HOLD native release not admitted or stage incomplete; inspect before retry"

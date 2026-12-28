@@ -130,8 +130,8 @@ class Control:
             raw = self._slots(item["slot"])
             require(isinstance(raw, bytes) and 1 <= len(raw) <= 4096
                     and hmac.compare_digest(hashlib.sha256(raw).hexdigest(), item["sha256"]))
-            token = raw.decode("ascii")
-            require(all(33 <= ord(char) <= 126 for char in token))
+            token = raw.decode("ascii").removesuffix("\n")
+            require(1 <= len(token) <= 1024 and all(33 <= ord(char) <= 126 for char in token))
             self._fresh()
             return token
         except Exception:  # noqa: BLE001 - never expose secret or credential location

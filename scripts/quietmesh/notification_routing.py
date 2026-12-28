@@ -126,8 +126,7 @@ class BoundRoute:
         except Exception:  # noqa: BLE001 - host callback may carry private data
             raise RouteHold("notification route generation changed or unavailable") from None
 
-    def send(self, presentation):
-        validate_presentation(presentation)
+    def _provider(self):
         self._check()
         kind = self._config["provider"]
         destination = self._config["destination"]
@@ -145,6 +144,15 @@ class BoundRoute:
         except Exception:  # noqa: BLE001 - never disclose resolver errors or private endpoint
             raise RouteHold("notification route credential or destination unavailable") from None
         self._check()
+        return provider
+
+    def preflight(self):
+        """Validate the selected credential and adapter without network I/O."""
+        self._provider()
+
+    def send(self, presentation):
+        validate_presentation(presentation)
+        provider = self._provider()
         # All adapters are bounded. Do not catch and retry ambiguous acceptance.
         require_acceptance(provider.send(presentation))
 

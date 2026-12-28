@@ -56,3 +56,15 @@ back the collector on failure. It must not change credentials or LVM
 policy as an implicit effect. Only the owner approves this lane;
 no PVE/PBS reboot, recovery operation, provider switching or
 storage relocation follows from successful staging.
+
+## Full-stage review before activation
+
+After staging all eleven artifacts, rerun the same helper with
+`--verify-revision REVIEWED_40_HEX` instead of `--source`. It rechecks
+host/role, actual root mount and free space, manifest pin, exact artifact
+set and each digest, and the durable STAGED marker. Partial stages remain
+valid for inspection but cannot produce a full-stage review receipt.
+Retain the bounded JSON separately for each host. This is a read-only
+precondition, not a rollout authorization: placement-aware service
+activation, rollback, installed parity and cross-host orchestration
+remain separate. Do not use the legacy /root rollout as a fallback.
