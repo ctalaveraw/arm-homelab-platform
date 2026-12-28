@@ -19,6 +19,7 @@ class WorkCopyTests(unittest.TestCase):
                 "complete": b"complete\n",
                 "approval.json": b"{}",
                 "events.jsonl": b"{}\n",
+                "runner.py": b"# historical detached runner; bytes only\n",
             }.items():
                 file = Path(tmp) / name
                 file.write_bytes(content)
@@ -28,6 +29,7 @@ class WorkCopyTests(unittest.TestCase):
                 blobs = module.snapshot(fd, os.getuid())
                 row = module.receipt("a" * 64, blobs, (1, 2))
                 self.assertFalse(row["migration_authorized"])
+                self.assertIn("runner.py", row["files"])
                 self.assertEqual(len(row["manifest_sha256"]), 64)
                 (Path(tmp) / "unreviewed").symlink_to("complete")
                 with self.assertRaises(ValueError):

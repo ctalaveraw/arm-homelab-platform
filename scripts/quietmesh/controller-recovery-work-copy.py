@@ -31,6 +31,7 @@ NAMES = {
     "all-rows.json",
     "predecessor.json",
     "worker-started",
+    "runner.py",
 }
 
 
@@ -180,10 +181,50 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(execute(args), sort_keys=True))
-    except (OSError, ValueError, TypeError, KeyError):
-        sys.exit(
-            "HOLD recovery work copy; source retained; inspect any incomplete destination"
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        allowed = {
+            "controller operator only",
+            "UUID shape",
+            "exact run",
+            "untrusted ancestor",
+            "private operator directory required",
+            "existing lock identity",
+            "completed run inventory",
+            "unreviewed run entry",
+            "private bounded file",
+            "source changed",
+            "cohort byte limit",
+            "completion marker",
+            "manifest review mismatch",
+            "copy capacity",
+            "nested mount",
+            "copy mismatch",
+            "lock replaced",
+            "state mount mismatch",
+        }
+        reason = (
+            str(exc)
+            if isinstance(exc, ValueError) and str(exc) in allowed
+            else "missing_path"
+            if isinstance(exc, FileNotFoundError)
+            else "permission_denied"
+            if isinstance(exc, PermissionError)
+            else "lock_busy"
+            if isinstance(exc, BlockingIOError)
+            else "source_or_destination_unavailable"
         )
+        print(
+            json.dumps(
+                {
+                    "state": "held",
+                    "reason": reason,
+                    "source_retained": True,
+                    "migration_authorized": False,
+                    "cleanup_authorized": False,
+                }
+            )
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":
