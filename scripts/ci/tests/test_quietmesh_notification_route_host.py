@@ -184,9 +184,9 @@ class HostTests(unittest.TestCase):
               patch.object(host, "_systemd_readonly", return_value=True) as check):
             self.assertEqual(host.systemd_slot("token"), self.token)
             self.assertEqual([call.args[-1] for call in check.call_args_list], [5, 4])
-            with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(self.root)}):
-                with self.assertRaises(control.ControlHold):
-                    host.systemd_slot("token")
+            with (patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(self.root)}),
+                  self.assertRaises(control.ControlHold)):
+                host.systemd_slot("token")
 
     def test_root_grant_and_pin_helpers_bind_existing_gotify(self):
         with self.session() as session:
