@@ -8,8 +8,12 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+# Explicit sibling imports also work with python -I on reviewed source.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import notification_activation as activation
 import notification_archive as archive

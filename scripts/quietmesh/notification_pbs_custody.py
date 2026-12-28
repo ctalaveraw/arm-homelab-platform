@@ -3,9 +3,13 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 import tempfile
 from itertools import islice
 from pathlib import Path
+
+# Explicit sibling imports also work with python -I on reviewed source.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import notification_archive as archive
 import notification_checkpoint_review as review
