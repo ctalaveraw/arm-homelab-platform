@@ -14,7 +14,9 @@ from pathlib import Path
 HOST = "home-phy-srv-deb-gitops-controller-01"
 DEST = "/srv/storage/state/services/quietmesh-operator/boot-evidence"
 STATE = "/srv/storage/state"
-HELPER = "25ff6c73ec6565c598f136adc6fe5a328c9e81d71e963ddc79a84fa92e2f68f0"
+# PR119 evidence-only helper, exact merged blob 59af4048972afd6df8d23b1ae5686c92c9f7d814.
+# A helper revision must update this pin AND the end-to-end fixture together.
+HELPER = "0c4c0dca7c206a929b4027600671ef9d84a172976ea69b30d414f3ab80216229"
 FILES = ("boot-acceptance.py", "before.json", "after.json")
 LIMIT = 262144
 
@@ -86,7 +88,16 @@ def mount_id(fd):
 
 def admit(fd, uuid):
     raw = subprocess.check_output(
-        ["/usr/bin/findmnt", "-rn", "-T", DEST, "-o", "TARGET,FSTYPE,UUID"],
+        [
+            "/usr/bin/findmnt",
+            "-rn",
+            "-T",
+            DEST,
+            "-t",
+            "ext4",
+            "-o",
+            "TARGET,FSTYPE,UUID",
+        ],
         text=True,
         timeout=10,
     ).strip()
@@ -108,26 +119,38 @@ def admit(fd, uuid):
     )
 
 
-def compare(source, blobs):
+def compare(blobs):
     need(digest(blobs["boot-acceptance.py"]) == HELPER, "helper pin")
-    # Invoke verified bytes, not a mutable executable in the source directory.
+    # Execute only the pinned helper and compare the exact in-memory bytes
+    # already read through the private source fd. No untrusted path reopen.
+    payload = json.dumps(
+        {
+            "helper": blobs["boot-acceptance.py"].decode(),
+            "before": json.loads(blobs["before.json"]),
+            "after": json.loads(blobs["after.json"]),
+        }
+    )
+    driver = (
+        "import json,sys; p=json.load(sys.stdin); "
+        "ns={'__name__':'quietmesh_verified_boot_helper'}; "
+        "exec(compile(p['helper'],'<verified boot helper>','exec'),ns); "
+        "print(json.dumps(ns['compare'](p['before'],p['after']),sort_keys=True))"
+    )
     result = subprocess.run(
-        [
-            sys.executable,
-            "-IB",
-            "-c",
-            blobs["boot-acceptance.py"].decode(),
-            "compare",
-            str(source / "before.json"),
-            str(source / "after.json"),
-        ],
+        [sys.executable, "-IB", "-c", driver],
+        input=payload.encode(),
         capture_output=True,
         check=True,
         timeout=15,
     )
     need(len(result.stdout) <= LIMIT, "comparison output bound")
     receipt = json.loads(result.stdout)
-    need(receipt.get("state") == "local_boot_continuity_pass", "boot comparison hold")
+    need(
+        receipt.get("state") == "local_boot_continuity_pass"
+        and receipt.get("before_boot_id") == json.loads(blobs["before.json"])["boot_id"]
+        and receipt.get("after_boot_id") == json.loads(blobs["after.json"])["boot_id"],
+        "boot comparison hold",
+    )
     return result.stdout
 
 
@@ -158,7 +181,14 @@ def copy(source, uuid):
             "unreviewed source entries",
         )
         blobs = {name: read(src, name, uid) for name in FILES}
-        comparison = compare(source, blobs)
+        comparison = compare(blobs)
+        if "comparison.json" in os.listdir(src):
+            prior = read(src, "comparison.json", uid)
+            need(
+                json.loads(prior) == json.loads(comparison),
+                "comparison receipt mismatch",
+            )
+            comparison = prior
         need(
             all(read(src, name, uid) == data for name, data in blobs.items()),
             "source changed during comparison",
@@ -178,6 +208,7 @@ def copy(source, uuid):
             receipt = {
                 "schema": "quietmesh.controller-evidence-copy.v1",
                 "source_retained": True,
+                "helper_sha256": HELPER,
                 "independent_backup": False,
                 "cleanup_authorized": False,
                 "files": {name: digest(data) for name, data in blobs.items()},
@@ -202,7 +233,7 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(copy(args.source, args.state_uuid), sort_keys=True))
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         sys.exit("HOLD evidence copy incomplete or not admitted; source retained")
 
 

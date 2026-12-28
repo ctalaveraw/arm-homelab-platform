@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "controller-boot-acceptance.py"
@@ -19,7 +20,8 @@ def fixture():
     units[boot.GATEWAY].update(Result="success", NRestarts="0")
     for unit in boot.SERVICES:
         units[unit] = {"ActiveState": "inactive", "Result": "success",
-                       "ExecMainStatus": "0", "ExecMainStartTimestampMonotonic": "1"}
+                       "ExecMainStatus": "0", "ExecMainStartTimestampMonotonic": "1",
+                       "ExecMainExitTimestampMonotonic": "2"}
     return {"schema": boot.SCHEMA, "host": boot.HOST, "boot_id": "0" * 8 + "-0000-0000-0000-" + "0" * 12,
             "mount_uuid": "1" * 8 + "-1111-1111-1111-" + "1" * 12,
             "release": "a" * 40, "platform": "b" * 40, "captured_at": 10,
@@ -85,6 +87,29 @@ class BootAcceptance(unittest.TestCase):
 
     def test_timer_not_triggered(self):
         self.after["units"][boot.TIMERS[0]]["LastTriggerUSecMonotonic"] = "0"
+        with self.assertRaises(ValueError):
+            boot.compare(self.before, self.after)
+
+    def test_typed_timer_timestamp(self):
+        with patch.object(boot, "command", side_effect=[
+            "ActiveState=active\nUnitFileState=enabled\n",
+            'o "/org/freedesktop/systemd1/unit/quietmesh_2dnotify_2dsample_2etimer"',
+            "t 679664557867",
+        ]) as call:
+            result = boot.properties(boot.TIMERS[1])
+            self.assertEqual(result["LastTriggerUSecMonotonic"], "679664557867")
+            self.assertEqual(call.call_args.args[-1], "LastTriggerUSecMonotonic")
+
+    def test_malformed_timer_timestamp(self):
+        for raw in ("s 679664557867", "t -1", "t 18446744073709551616",
+                    "t 1w 20h 47min 44.557867s"):
+            with self.subTest(raw=raw), patch.object(boot, "command", side_effect=[
+                'o "/org/freedesktop/systemd1/unit/quietmesh_2dnotify_2dsample_2etimer"', raw,
+            ]), self.assertRaises(ValueError):
+                boot.timer_trigger(boot.TIMERS[1])
+
+    def test_inflight_oneshot(self):
+        self.after["units"][boot.SERVICES[0]]["ExecMainExitTimestampMonotonic"] = "0"
         with self.assertRaises(ValueError):
             boot.compare(self.before, self.after)
 
