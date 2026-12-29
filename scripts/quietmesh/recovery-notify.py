@@ -22,6 +22,7 @@ import notification_activation as activation
 import notification_adapters as adapters
 import notification_archive as archive
 import notification_core as core
+import notification_focus as focus
 import notification_gotify as gotify
 import notification_journal_audit as journal_audit
 import notification_policy as cadence
@@ -718,6 +719,48 @@ def attempt_status(state_path, state, current, send, legacy_send=None):
     return accepted
 
 
+def reconcile_focused(state_path, state, value, current, send):
+    """Existing sampled slot, with independent incident semantics and retry budget."""
+    before = core.encode(state)
+    state["focus"], candidates = focus.observe(state.get("focus"), value, current)
+    pending = state["pending"]
+    if pending is not None:
+        kind = pending.get("focus_kind")
+        if kind not in focus.KINDS:
+            # Never erase/reclassify a previously queued legacy notification.
+            raise ValueError("legacy pending sampled notification; settle before focused activation")
+        retry = cadence.retry_decision(pending, current)
+        if retry == "exhausted":
+            state["focus"] = focus.settle(state["focus"], kind, False)
+            state["pending"] = None
+            state["exhausted"] = {"value": pending["value"], "attempts": cadence.MAX_STATUS_ATTEMPTS,
+                                  "focus_kind": kind}
+            candidates = [k for k in candidates if k != kind]
+        elif focus.reversed_condition(state["focus"], kind):
+            # Do not send an incident that has actually reversed.
+            state["pending"] = None
+        elif retry == "waiting" or kind not in candidates:
+            if core.encode(state) != before:
+                write_json(state_path, state, 0o600)
+            return False
+    if state["pending"] is None and candidates:
+        kind = candidates[0]
+        state["pending"] = {"focus_kind": kind, "value": value,
+                            "presentation": focus.presentation(kind)}
+    if state["pending"] is None:
+        if core.encode(state) != before:
+            write_json(state_path, state, 0o600)
+        return False
+    pending = state["pending"]
+    pending.update(cadence.record_attempt(pending, current))
+    write_json(state_path, state, 0o600)
+    require_acceptance(send(validate_presentation(pending["presentation"])))
+    state["focus"] = focus.settle(state["focus"], pending["focus_kind"], True)
+    state.update(last=pending["value"], last_sent_at=current, pending=None)
+    write_json(state_path, state, 0o600)
+    return True
+
+
 def reconcile(state_path, sample_path, current, send, profile="concise", policy="normal",
               minutes=cadence.DEFAULT_MINUTES, legacy_send=None, milestone_percent=0):
     cadence.interval_seconds(minutes)
@@ -732,6 +775,10 @@ def reconcile(state_path, sample_path, current, send, profile="concise", policy=
         state = {"last": None, "pending": None}
     delivered = False
     data, value = read_effective(sample_path, current)
+    if policy == "focused":
+        return reconcile_focused(state_path, state, value, current, send)
+    if state["pending"] is not None and "focus_kind" in state["pending"]:
+        raise ValueError("focused pending notification; settle before policy rollback")
     carry = {}
     discarded = False
     pending = state["pending"]
@@ -828,6 +875,8 @@ def prepare_gotify_rollback(state_path):
 def rearm_decision(state, value, current):
     """Only a matching, fresh, still meaningful observation may be rearmed."""
     pending = state["pending"]
+    if (pending is not None and "focus_kind" in pending) or "focus_kind" in (state.get("exhausted") or {}):
+        return "focused_incident_managed"
     if pending is not None:
         if cadence.retry_decision(pending, current) != "exhausted":
             return "pending_active"
@@ -928,7 +977,7 @@ def parse_sender_settings(raw):
         raise ValueError("sender settings unavailable")
     match = re.search(
         r"path=/usr/bin/python3 ; argv\[\]=/usr/bin/python3 -IB /usr/local/libexec/quietmesh-recovery-notify\.py "
-        r"send (concise|detailed|verbose|json|debug) (normal|quiet|debug) (1[5-9]|2[0-9]|30)"
+        r"send (concise|detailed|verbose|json|debug) (normal|quiet|debug|focused) (1[5-9]|2[0-9]|30)"
         r"(?: (0|10|25|50))? ;", raw)
     if match is None:
         raise ValueError("sender settings unavailable")
@@ -1005,6 +1054,20 @@ def diagnose(state_path, sample_path, event_path, current, policy="normal", minu
         "retry_waiting" if retry == "waiting" and candidate in ("routine_eligible", "milestone_eligible") else
         candidate
     )
+    if policy == "focused":
+        focus_state, candidates = focus.observe(state.get("focus"), value, current)
+        report["focus"] = focus_state
+        report["status_milestones_crossed"] = []
+        report["status_decision"] = (
+            "legacy_pending_hold" if pending is not None and "focus_kind" not in pending else
+            "retry_waiting" if pending is not None and retry == "waiting" and pending.get("focus_kind") in candidates else
+            candidates[0] if candidates else "focused_suppressed"
+        )
+        report["status_pending_decision"] = (
+            None if pending is None else "retry_pending" if pending.get("focus_kind") in candidates
+            else "hold_legacy" if "focus_kind" not in pending else
+            "discard_superseded" if focus.reversed_condition(focus_state, pending["focus_kind"]) else "suspended"
+        )
     return report
 
 
@@ -1156,7 +1219,7 @@ def _delivery_cycle_locked(provider, legacy_status_send, profile, policy, minute
         state = read_json(state_path)
     except FileNotFoundError:
         return "sampled_uninitialized"
-    if state["pending"] is not None:
+    if state["pending"] is not None and policy != "focused":
         return "sampled_pending"
     if progress_dispatch is not None:
         return progress_dispatch(terminal_result, cycle_started)
@@ -2111,3 +2174,4 @@ if __name__ == "__main__":
         action = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("sample", "send", "preview", "enqueue", "enqueue-test", "diagnose", "retry", "preview-receipts", "enqueue-receipts", "enqueue-receipt-test", "source-self-test", "policy-self-test", "journal-self-test", "journal-audit", "journal-shadow-self-test", "journal-shadow-init", "journal-shadow-check", "delivery-health-self-test", "rearm-sampled", "provider-self-test", "prepare-gotify-rollback", "wave-self-test", "lifecycle-self-test", "diagnose-deployed", "route-inventory", "route-authority-receipt", "route-review", "route-apply", "readiness-self-test", "archive-self-test", "archive-export", "archive-verify", "progress-archive-export", "progress-archive-verify", "journal-cutover-review", "integration-self-test", "progress-self-test", "preview-progress", "progress-state-self-test", "bounded-provider-canary", "paired-integration-self-test", "trusted-source-review", "pair-archive-export", "pair-archive-verify", "activation-self-test", "prepare-activation", "activate-trusted-source", "pause-activation", "resume-activation", "initialize-pending", "verify-paused", "trusted-progress-review", "progress-live-self-test", "prepare-progress-activation", "activate-progress", "pause-progress-activation", "resume-progress-activation", "verify-progress-candidate", "verify-progress-paused") else "unknown"
         print(f"HOLD: recovery notification {action}: {safe_failure(exc)}", file=sys.stderr)
         sys.exit(1)
+

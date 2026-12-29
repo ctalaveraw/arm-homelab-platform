@@ -7,7 +7,7 @@ and important transitions; this module never infers operation completion.
 
 import math
 
-POLICIES = ("normal", "quiet", "debug")
+POLICIES = ("normal", "quiet", "debug", "focused")
 DEFAULT_MINUTES = 15
 MAX_STATUS_ATTEMPTS = 6
 MILESTONE_STEPS = (0, 10, 25, 50)
@@ -110,3 +110,22 @@ def self_test():
         raise ValueError("sampled retry fixture failed")
     print("PASS isolated cadence and pending policy fixture; no delivery attempted")
     print("PASS sampled retry boundary fixture; no delivery attempted")
+    import notification_focus as focus
+    state = None
+    for t in range(0, 601, 120):
+        state, candidates = focus.observe(state, {"state": "observed", "phases": {"census": t}}, t)
+        if candidates:
+            raise ValueError("routine inventory was not suppressed")
+    for t in range(720, 1321, 120):
+        state, candidates = focus.observe(state, {"state": "unavailable"}, t)
+    if candidates != ["observer_unavailable"]:
+        raise ValueError("focused outage boundary failed")
+    state = focus.settle(state, candidates[0], True)
+    state, candidates = focus.observe(state, {"state": "observed"}, 1440)
+    if candidates:
+        raise ValueError("focused recovery debounce failed")
+    state, candidates = focus.observe(state, {"state": "observed"}, 1560)
+    if candidates != ["observer_recovered"]:
+        raise ValueError("focused recovery boundary failed")
+    print("PASS focused inventory suppression and incident boundaries; no delivery attempted")
+
