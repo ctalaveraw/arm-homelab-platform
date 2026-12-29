@@ -6,14 +6,24 @@ OUTAGE_SECONDS = 600
 RECOVERY_SECONDS = 120
 MAX_POLL_GAP = 300
 HEADROOM_RECOVERY = 5 * 2**30
-KINDS = ("observer_unavailable", "observer_recovered", "capacity_low", "capacity_recovered")
+KINDS = (
+    "observer_unavailable",
+    "observer_recovered",
+    "capacity_low",
+    "capacity_recovered",
+)
 
 
 def initial():
     return {
-        "version": 1, "observed": None, "since": None, "last_poll": None,
-        "outage_announced": False, "capacity_low": None,
-        "capacity_announced": False, "blocked": [],
+        "version": 1,
+        "observed": None,
+        "since": None,
+        "last_poll": None,
+        "outage_announced": False,
+        "capacity_low": None,
+        "capacity_announced": False,
+        "blocked": [],
     }
 
 
@@ -25,9 +35,14 @@ def observe(previous, value, current):
     debounce, but never clears a previously announced incident.
     """
     state = initial() if previous is None else dict(previous)
-    if (set(state) != set(initial()) or type(state["version"]) is not int
-            or state["version"] != 1 or type(current) not in (int, float)
-            or not math.isfinite(current) or current < 0):
+    if (
+        set(state) != set(initial())
+        or type(state["version"]) is not int
+        or state["version"] != 1
+        or type(current) not in (int, float)
+        or not math.isfinite(current)
+        or current < 0
+    ):
         raise ValueError("invalid focus state")
     for key in ("observed", "capacity_low"):
         if state[key] is not None and type(state[key]) is not bool:
@@ -37,19 +52,26 @@ def observe(previous, value, current):
             raise ValueError("invalid focus latch")
     for key in ("since", "last_poll"):
         t = state[key]
-        if t is not None and (type(t) not in (int, float) or not math.isfinite(t) or t < 0):
+        if t is not None and (
+            type(t) not in (int, float) or not math.isfinite(t) or t < 0
+        ):
             raise ValueError("invalid focus timestamp")
-    if (not isinstance(state["blocked"], list)
-            or any(k not in KINDS for k in state["blocked"])
-            or len(set(state["blocked"])) != len(state["blocked"])):
+    if (
+        not isinstance(state["blocked"], list)
+        or any(k not in KINDS for k in state["blocked"])
+        or len(set(state["blocked"])) != len(state["blocked"])
+    ):
         raise ValueError("invalid focus exhaustion")
     if value["state"] not in ("observed", "unavailable"):
         raise ValueError("invalid observation")
     observed = value["state"] == "observed"
     prior = state["last_poll"]
-    if (state["observed"] != observed or state["since"] is None
-            or current < state["since"]
-            or (prior is not None and not 0 <= current - prior <= MAX_POLL_GAP)):
+    if (
+        state["observed"] != observed
+        or state["since"] is None
+        or current < state["since"]
+        or (prior is not None and not 0 <= current - prior <= MAX_POLL_GAP)
+    ):
         state["since"] = current
     state["observed"] = observed
     elapsed = current - (state["since"] if state["since"] is not None else current)
@@ -57,7 +79,9 @@ def observe(previous, value, current):
     threshold = RECOVERY_SECONDS if observed else OUTAGE_SECONDS
     state["last_poll"] = current if elapsed < threshold else None
 
-    available = value.get("capacity", {}).get("above_buffer_bytes") if observed else None
+    available = (
+        value.get("capacity", {}).get("above_buffer_bytes") if observed else None
+    )
     if available is not None:
         if type(available) is not int or available < 0:
             raise ValueError("invalid headroom")
@@ -78,16 +102,7 @@ def observe(previous, value, current):
         desired.append("observer_unavailable")
     # Exhausted incidents cannot rearm merely because an unrelated field
     # changes or capacity is temporarily unknown.
-    keep = []
-    for k in state["blocked"]:
-        if k == "observer_unavailable" and not observed:
-            keep.append(k)
-        elif k == "observer_recovered" and observed:
-            keep.append(k)
-        elif k == "capacity_low" and state["capacity_low"] is not False:
-            keep.append(k)
-        elif k == "capacity_recovered" and state["capacity_low"] is not True:
-            keep.append(k)
+    keep = [k for k in state["blocked"] if not reversed_condition(state, k)]
     state["blocked"] = keep
     return state, [k for k in desired if k not in keep]
 

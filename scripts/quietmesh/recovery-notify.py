@@ -22,10 +22,10 @@ import notification_activation as activation
 import notification_adapters as adapters
 import notification_archive as archive
 import notification_core as core
+import notification_focus as focus
 import notification_gotify as gotify
 import notification_journal_audit as journal_audit
 import notification_policy as cadence
-import notification_focus as focus
 import notification_progress as progress
 import notification_progress_runtime as progress_runtime
 import notification_progress_source as progress_source
