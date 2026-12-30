@@ -101,6 +101,8 @@ class GatewayOnlyTests(unittest.TestCase):
         ) as command:
             module.preflight()
             self.assertEqual(command.call_count, 4)
-        with patch.object(module, "command", side_effect=["storage_sdcard", "not-found"]):
-            with self.assertRaisesRegex(ValueError, "LoadState"):
-                module.preflight()
+        with (
+            patch.object(module, "command", side_effect=["storage_sdcard", "not-found"]),
+            self.assertRaisesRegex(ValueError, "LoadState"),
+        ):
+            module.preflight()
