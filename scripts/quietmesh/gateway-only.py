@@ -17,6 +17,9 @@ UNIT = Path("/etc/systemd/system") / SERVICE
 HELPER = Path("/usr/local/sbin/quietmesh-runtime")
 BASE = Path("/srv/apps/quietmesh-mcp/releases")
 ACTIVE = Path("/run/quietmesh-mcp/release")
+MOUNT = "srv-storage-state.mount"
+STATE = "/srv/storage/state"
+MOUNT_FRAGMENT = Path("/run/systemd/generator") / MOUNT
 DROP_DIR = UNIT.parent / (SERVICE + ".d")
 DROP = DROP_DIR / "90-quietmesh-release.conf"
 PIN = re.compile(r"[a-f0-9]{64}")
@@ -157,6 +160,34 @@ def admit(args):
     return raw, False
 
 
+def preflight():
+    """Check both live backing/dependency and offline unit admission before writes."""
+    require(
+        command("findmnt", "-kn", "-M", STATE, "-t", "ext4", "-o", "LABEL")
+        == "storage_sdcard",
+        "expected SD backing",
+    )
+    for prop, expected in (("LoadState", "loaded"), ("ActiveState", "active")):
+        require(
+            command("systemctl", "show", MOUNT, "--value", "-p", prop) == expected,
+            "live state mount " + prop + " mismatch",
+        )
+    require(
+        command("systemctl", "show", MOUNT, "--value", "-p", "FragmentPath")
+        == str(MOUNT_FRAGMENT),
+        "unexpected live state mount fragment",
+    )
+    require(
+        command("systemctl", "show", MOUNT, "--value", "-p", "SourcePath")
+        == "/etc/fstab",
+        "unexpected live state mount source",
+    )
+    safe_file(MOUNT_FRAGMENT)
+    # The offline verifier does not necessarily load live generated units.
+    # Supply the real admitted fragment, not a synthetic mount or relaxed unit.
+    command("systemd-analyze", "verify", str(UNIT), str(MOUNT_FRAGMENT))
+
+
 def restart(revision):
     command("systemctl", "daemon-reload")
     command("systemctl", "restart", SERVICE)
@@ -201,20 +232,24 @@ def run(args):
         return "candidate_already_selected"
 
     require(selected(args.previous), "baseline not active")
+    if args.mode != "plan":
+        require(args.confirm == "GATEWAY-ONLY-MAINTENANCE", "approval required")
+    preflight()
     if args.mode == "plan":
         return "candidate_admitted_no_change"
-    require(args.confirm == "GATEWAY-ONLY-MAINTENANCE", "approval required")
     install_drop(raw)
     try:
         command("systemctl", "daemon-reload")
-        command("systemd-analyze", "verify", str(UNIT))
         command("systemctl", "restart", SERVICE)
         require(selected(args.candidate), "gateway local postcondition failed")
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         # A single explicit rollback of only our exact override; never touch
         # terminal publishers, credential files, marker files or native hosts.
         remove_drop(raw)
-        restart(args.previous)
+        command("systemctl", "daemon-reload")
+        if not selected(args.previous):
+            restart(args.previous)
+        require(selected(args.previous), "baseline rollback not verified")
         raise ValueError("candidate failed; baseline restored") from exc
     return "candidate_selected"
 
