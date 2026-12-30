@@ -19,6 +19,7 @@ BASE = Path("/srv/apps/quietmesh-mcp/releases")
 ACTIVE = Path("/run/quietmesh-mcp/release")
 MOUNT = "srv-storage-state.mount"
 STATE = "/srv/storage/state"
+MOUNT_FRAGMENT = Path("/run/systemd/generator") / MOUNT
 DROP_DIR = UNIT.parent / (SERVICE + ".d")
 DROP = DROP_DIR / "90-quietmesh-release.conf"
 PIN = re.compile(r"[a-f0-9]{64}")
@@ -171,7 +172,20 @@ def preflight():
             command("systemctl", "show", MOUNT, "--value", "-p", prop) == expected,
             "live state mount " + prop + " mismatch",
         )
-    command("systemd-analyze", "verify", str(UNIT))
+    require(
+        command("systemctl", "show", MOUNT, "--value", "-p", "FragmentPath")
+        == str(MOUNT_FRAGMENT),
+        "unexpected live state mount fragment",
+    )
+    require(
+        command("systemctl", "show", MOUNT, "--value", "-p", "SourcePath")
+        == "/etc/fstab",
+        "unexpected live state mount source",
+    )
+    safe_file(MOUNT_FRAGMENT)
+    # The offline verifier does not necessarily load live generated units.
+    # Supply the real admitted fragment, not a synthetic mount or relaxed unit.
+    command("systemd-analyze", "verify", str(UNIT), str(MOUNT_FRAGMENT))
 
 
 def restart(revision):

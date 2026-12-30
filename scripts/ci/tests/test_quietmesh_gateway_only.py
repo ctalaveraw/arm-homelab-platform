@@ -96,13 +96,45 @@ class GatewayOnlyTests(unittest.TestCase):
             restart.assert_not_called()
 
     def test_preflight_checks_live_mount_then_unit(self):
-        with patch.object(
-            module, "command", side_effect=["storage_sdcard", "loaded", "active", ""]
-        ) as command:
+        with (
+            patch.object(
+                module,
+                "command",
+                side_effect=[
+                    "storage_sdcard",
+                    "loaded",
+                    "active",
+                    str(module.MOUNT_FRAGMENT),
+                    "/etc/fstab",
+                    "",
+                ],
+            ) as command,
+            patch.object(module, "safe_file") as safe_file,
+        ):
             module.preflight()
-            self.assertEqual(command.call_count, 4)
+            self.assertEqual(command.call_count, 6)
+            safe_file.assert_called_once_with(module.MOUNT_FRAGMENT)
+            command.assert_called_with(
+                "systemd-analyze", "verify", str(module.UNIT), str(module.MOUNT_FRAGMENT)
+            )
         with (
             patch.object(module, "command", side_effect=["storage_sdcard", "not-found"]),
             self.assertRaisesRegex(ValueError, "LoadState"),
         ):
             module.preflight()
+
+    def test_preflight_refuses_foreign_fragment(self):
+        with (
+            patch.object(
+                module,
+                "command",
+                side_effect=[
+                    "storage_sdcard", "loaded", "active", "/tmp/srv-storage-state.mount"
+                ],
+            ) as command,
+            patch.object(module, "safe_file") as safe_file,
+            self.assertRaisesRegex(ValueError, "fragment"),
+        ):
+            module.preflight()
+        self.assertEqual(command.call_count, 4)
+        safe_file.assert_not_called()
